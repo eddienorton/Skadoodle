@@ -10,7 +10,13 @@ import FirebaseStorage
 import Combine
 import Vision
 
-enum DualToneStyle: String, CaseIterable, Identifiable, Codable {
+/// Purely an internal dispatch tag for drawDualToneLine's own switch below —
+/// no longer part of PenType's public shape. Kept as a plain String-backed
+/// enum (not CaseIterable/Identifiable/Codable) solely so the old persisted
+/// "lastDualToneStyle" / "doodleLastDualToneStyle" UserDefaults values (saved
+/// before this pens-are-flat-cases change) can still be looked up by name for
+/// one-time migration in DrawScreen.swift / CustomStampViews.swift.
+private enum DualToneStyle: String {
     case gradient    = "Gradient"
     case split       = "Split"
     case reactive    = "Reactive"
@@ -22,27 +28,6 @@ enum DualToneStyle: String, CaseIterable, Identifiable, Codable {
     case bubble      = "Bubble"
     case stars       = "Stars"
     case tube        = "Tube"
-    var id: String { rawValue }
-
-    /// One precise icon per sub-style — the single source of truth for both
-    /// the style-picker chips (DualToneStyleChip) and the main pen toolbar
-    /// button, so whichever style is actually active is what's shown, not a
-    /// single generic "Dual Tone" icon regardless of which of the 12 is on.
-    var icon: String {
-        switch self {
-        case .gradient:    return "arrow.left.to.line.alt"
-        case .split:       return "rectangle.split.2x1"
-        case .reactive:    return "arrow.up.left.and.arrow.down.right"
-        case .alternating: return "alternatingcurrent"
-        case .braid:       return "link"
-        case .trim:        return "line.3.horizontal"
-        case .hairy:       return "sun.min"
-        case .thorns:      return "bolt"
-        case .bubble:      return "circle.grid.3x3"
-        case .stars:       return "star"
-        case .tube:        return "cylinder"
-        }
-    }
 }
 
 enum PenType: Equatable {
@@ -62,7 +47,27 @@ enum PenType: Equatable {
     case hearts
     case sparkle
     case splatter
-    case dualTone(DualToneStyle)
+    // Former "Dual Tone" sub-styles — flattened to plain top-level cases so
+    // color count (1 vs 2) is just a per-pen property (see usesSecondColor
+    // below), not a whole separate category with its own picker UI. Category
+    // placement (which PenCategory tab each lives in) is decided in
+    // DrawScreen.swift's PenStudioSheet, not here.
+    case gradient
+    case split
+    case reactive
+    case alternating
+    case braid
+    case trim
+    case hairy
+    case thorns
+    case bubble
+    case stars
+    case tube
+    case vine
+    case rainbow
+    case smoke
+    case ladder
+    case chain
 
     var displayName: String {
         switch self {
@@ -82,7 +87,22 @@ enum PenType: Equatable {
         case .hearts:   return "Hearts"
         case .sparkle:  return "Sparkle"
         case .splatter: return "Splatter"
-        case .dualTone: return "Dual Tone"
+        case .gradient:    return "Gradient"
+        case .split:       return "Split"
+        case .reactive:    return "Reactive"
+        case .alternating: return "Alternating"
+        case .braid:       return "Braid"
+        case .trim:        return "Trim"
+        case .hairy:       return "Hairy"
+        case .thorns:      return "Thorns"
+        case .bubble:      return "Bubble"
+        case .stars:       return "Stars"
+        case .tube:        return "Tube"
+        case .vine:        return "Vine"
+        case .rainbow:     return "Rainbow"
+        case .smoke:       return "Smoke"
+        case .ladder:      return "Ladder"
+        case .chain:       return "Chain Link"
         }
     }
 
@@ -104,19 +124,40 @@ enum PenType: Equatable {
         case .hearts:   return "heart.fill"
         case .sparkle:  return "sparkle"
         case .splatter: return "burst.fill"
-        case .dualTone(let style): return style.icon
+        // Same one-icon-per-style mapping the old DualToneStyle.icon used to provide.
+        case .gradient:    return "arrow.left.to.line.alt"
+        case .split:       return "rectangle.split.2x1"
+        case .reactive:    return "arrow.up.left.and.arrow.down.right"
+        case .alternating: return "alternatingcurrent"
+        case .braid:       return "link"
+        case .trim:        return "line.3.horizontal"
+        case .hairy:       return "sun.min"
+        case .thorns:      return "bolt"
+        case .bubble:      return "circle.grid.3x3"
+        case .stars:       return "star"
+        case .tube:        return "cylinder"
+        case .vine:        return "leaf.fill"
+        case .rainbow:     return "paintpalette.fill"
+        case .smoke:       return "cloud.fill"
+        case .ladder:      return "h.square.fill"
+        case .chain:       return "link.circle.fill"
         }
     }
 
-    var isDualTone: Bool {
-        if case .dualTone = self { return true }
-        _ = self  // suppress exhaustiveness warning for new cases
-        return false
-    }
-
-    var dualToneStyle: DualToneStyle {
-        if case .dualTone(let s) = self { return s }
-        return .gradient
+    /// True for any pen that needs a second color (colorB) to render at all.
+    /// Pen Studio shows a second-color swatch row under the main color row
+    /// whenever this is true, regardless of which category tab the pen is
+    /// filed under — this is what replaces the old "Dual Tone" category.
+    var usesSecondColor: Bool {
+        switch self {
+        case .confetti, .splatter,
+             .gradient, .split, .reactive, .alternating,
+             .braid, .trim, .hairy, .thorns, .bubble, .stars, .tube,
+             .vine, .ladder, .chain:
+            return true
+        default:
+            return false
+        }
     }
 }
 
@@ -371,9 +412,29 @@ struct DrawingCanvas: View {
                         targetW = lineWidth * ramp + 1.0 * (1.0 - ramp)
                     }
                     if currentLine == nil, let start = lastPoint {
+                        // Bug found while investigating a report that Ladder's rails were
+                        // still skipping after the minSegLen fixes above: these first two
+                        // seed widths were a hardcoded ABSOLUTE 1.0 (point), not a fraction
+                        // of lineWidth like every other captured width in this closure. Every
+                        // pen reads its rendered width back through `pressureAt(i, in: line)`
+                        // = `line.widths[i] / line.lineWidth` — a ratio meant to always land
+                        // in a sane, thickness-independent range (e.g. ~0.3-1.3x). At i=0/1,
+                        // that ratio was actually `1.0 / lineWidth`, which is only reasonable
+                        // for a THIN preset — at a thick preset (60, 90, 130pt) it collapses
+                        // to a near-zero fraction, so the very first captured segment of
+                        // EVERY new stroke rendered at a near-invisible width regardless of
+                        // pen thickness. Most pens have a thick-enough core that a one-segment
+                        // dip reads as a natural taper-in; Ladder's rails are already thin
+                        // (baseW * 0.22) and read continuously, so a near-zero start reads as
+                        // a visible gap — worse if the shape is drawn as several separate
+                        // strokes, since this fires again at the start of each one. Fixed by
+                        // seeding both widths proportional to lineWidth (matching the 0.3
+                        // floor already used a few lines up in the isPencil-non-.pencil
+                        // branch) instead of an absolute constant.
+                        let seedW = lineWidth * 0.3
                         currentLine = DrawingLine(
                             points: [start, point],
-                            widths: [1.0, 1.0],
+                            widths: [seedW, seedW],
                             color: isEraser ? canvasColor : currentColor,
                             lineWidth: lineWidth,
                             isEraser: isEraser,
@@ -845,8 +906,42 @@ func renderLine(_ line: DrawingLine, in context: inout GraphicsContext, canvasCo
         drawSparkleLine(line, in: &context)
     case .splatter:
         drawSplatterLine(line, in: &context)
-    case .dualTone(let style):
-        drawDualToneLine(line, style: style, in: &context)
+    // Flattened former "Dual Tone" styles all still forward into the same
+    // proven drawDualToneLine implementation below — only the outer dispatch
+    // changed (11 flat cases instead of one wrapper case + internal switch),
+    // the actual rendering logic for each style is completely untouched.
+    case .gradient:
+        drawDualToneLine(line, style: .gradient, in: &context)
+    case .split:
+        drawDualToneLine(line, style: .split, in: &context)
+    case .reactive:
+        drawDualToneLine(line, style: .reactive, in: &context)
+    case .alternating:
+        drawDualToneLine(line, style: .alternating, in: &context)
+    case .braid:
+        drawDualToneLine(line, style: .braid, in: &context)
+    case .trim:
+        drawDualToneLine(line, style: .trim, in: &context)
+    case .hairy:
+        drawDualToneLine(line, style: .hairy, in: &context)
+    case .thorns:
+        drawDualToneLine(line, style: .thorns, in: &context)
+    case .bubble:
+        drawDualToneLine(line, style: .bubble, in: &context)
+    case .stars:
+        drawDualToneLine(line, style: .stars, in: &context)
+    case .tube:
+        drawDualToneLine(line, style: .tube, in: &context)
+    case .vine:
+        drawVineLine(line, in: &context)
+    case .rainbow:
+        drawRainbowLine(line, in: &context)
+    case .smoke:
+        drawSmokeLine(line, in: &context)
+    case .ladder:
+        drawLadderLine(line, in: &context)
+    case .chain:
+        drawChainLine(line, in: &context)
     }
 }
 
@@ -1564,6 +1659,489 @@ private func drawSplatterLine(_ line: DrawingLine, in context: inout GraphicsCon
     }
 }
 
+/// A small asymmetric pointed-oval "leaf" silhouette — two quadratic-curve
+/// lobes meeting at a tip and a base, one lobe bulging more than the other so
+/// it reads as a leaf rather than a perfectly symmetric almond. Same
+/// parametric-shape-helper convention as heartPath/sparklePath above.
+private func leafPath(center: CGPoint, size: CGFloat, rotation: CGFloat) -> Path {
+    var path = Path()
+    let half = size / 2
+    func rotated(_ p: CGPoint) -> CGPoint {
+        let rx = p.x * cos(rotation) - p.y * sin(rotation)
+        let ry = p.x * sin(rotation) + p.y * cos(rotation)
+        return CGPoint(x: center.x + rx, y: center.y + ry)
+    }
+    let tip = rotated(CGPoint(x: 0, y: -half))
+    let base = rotated(CGPoint(x: 0, y: half))
+    let leftControl = rotated(CGPoint(x: -half * 0.62, y: 0))
+    let rightControl = rotated(CGPoint(x: half * 0.48, y: 0))
+    path.move(to: tip)
+    path.addQuadCurve(to: base, control: leftControl)
+    path.addQuadCurve(to: tip, control: rightControl)
+    path.closeSubpath()
+    return path
+}
+
+private func drawVineLine(_ line: DrawingLine, in context: inout GraphicsContext) {
+    // Core stroke (colorA, the vine's stem) with curling tendril + leaf pairs
+    // (colorB) sprouting off it at arc-length intervals, alternating sides.
+    // Organic/curved evolution of Thorns/Hairy — those use straight spikes/
+    // hairs, this uses a quadratic-curve "C" tendril capped with a leaf shape.
+    // Pressure scales core width and sprout size, same as Hairy/Thorns.
+    let baseW = line.lineWidth
+    let count = line.points.count
+    if count == 1 {
+        let pt = line.points[0]
+        context.fill(Path(ellipseIn: CGRect(x: pt.x - baseW/2, y: pt.y - baseW/2, width: baseW, height: baseW)), with: .color(line.color))
+        return
+    }
+    let vineCoreW   = baseW * 0.3
+    let leafSize    = baseW * 0.9
+    let stemLen     = baseW * 0.5
+    let vineSpacing = baseW * 1.7
+    let backLean: CGFloat = 0.35  // same rearward-lean concept as Thorns, gentler
+
+    var arcLen = [CGFloat](repeating: 0, count: count)
+    for i in 1..<count {
+        arcLen[i] = arcLen[i-1] + hypot(line.points[i].x - line.points[i-1].x,
+                                         line.points[i].y - line.points[i-1].y)
+    }
+
+    // Core stroke — segment-by-segment for pressure response. No taper — same
+    // rule as every other pen this session.
+    for i in 1..<count {
+        let taper = strokeTaper(i: i, count: count, taperFraction: 0.2, suppressTail: true, suppressHead: true)
+        let w = vineCoreW * max(0.08, taper) * pressureAt(i, in: line)
+        var seg = Path()
+        seg.move(to: line.points[i-1])
+        seg.addLine(to: line.points[i])
+        context.stroke(seg, with: .color(line.color),
+                       style: StrokeStyle(lineWidth: w, lineCap: .round, lineJoin: .round))
+    }
+
+    // Sprouts — a short straight stem fanning outward from the core (mostly
+    // perpendicular, with a slight backward lean like Thorns' spikes), capped
+    // with a leaf whose own BASE sits exactly at the stem's outer tip and
+    // extends further outward from there. The whole sprout radiates cleanly
+    // away from the stroke the way Thorns' spikes do — it never curves back
+    // toward the core, which is what made the previous version's tendril+leaf
+    // read as looping back onto the stem instead of fanning out like leaves.
+    // Uses the same wider lo/hi direction-sampling window as Braid/Hairy/
+    // Thorns/Trim to avoid raw-adjacent-point jitter in the fan direction.
+    var nextSproutAt: CGFloat = vineSpacing * 0.5
+    var sproutIdx = 0
+    for i in 1..<count {
+        guard arcLen[i] >= nextSproutAt else { continue }
+        nextSproutAt += vineSpacing
+
+        let pt = line.points[i]
+        let lo = max(0, i-1), hi = min(count-1, i+1)
+        let ddx = line.points[hi].x - line.points[lo].x
+        let ddy = line.points[hi].y - line.points[lo].y
+        let dlen = hypot(ddx, ddy)
+        guard dlen > 0 else { continue }
+        let tx = ddx / dlen, ty = ddy / dlen  // tangent (direction of travel)
+        let nx = -ty, ny = tx                  // perpendicular normal
+
+        let side: CGFloat = (sproutIdx % 2 == 0) ? 1 : -1
+        let s = CGFloat(sproutIdx)
+        let r1 = fabs(sin(s * 127.1 + 1.0))
+        let r2 = fabs(sin(s * 311.7 + 2.0))
+        let r3 = fabs(sin(s * 73.3  + 3.0))
+        sproutIdx += 1
+
+        let pressure = pressureAt(i, in: line)
+
+        // Outward fan direction — perpendicular to the stroke, leaning
+        // slightly backward against the direction of travel (backLean),
+        // exactly like Thorns' spike direction. Normalized so stem + leaf
+        // both travel along one single straight line.
+        let rawDX = nx * side - tx * backLean
+        let rawDY = ny * side - ty * backLean
+        let rawLen = max(hypot(rawDX, rawDY), 0.0001)
+        let odx = rawDX / rawLen, ody = rawDY / rawLen
+
+        let stemActualLen = stemLen * (0.8 + r1 * 0.5) * pressure
+        let stemEnd = CGPoint(x: pt.x + odx * stemActualLen, y: pt.y + ody * stemActualLen)
+
+        // Short straight stem connecting the core to the leaf's base.
+        var stem = Path()
+        stem.move(to: pt)
+        stem.addLine(to: stemEnd)
+        context.stroke(stem, with: .color(line.colorB),
+                       style: StrokeStyle(lineWidth: (baseW * 0.09) * pressure, lineCap: .round))
+
+        // Leaf continues in the same outward direction — leafPath's local
+        // base-to-tip axis maps to (odx,ody) when rotated by
+        // atan2(ody,odx) + 90°, and centering the leaf half its own length
+        // further out than stemEnd puts its BASE exactly at stemEnd (not its
+        // middle), so the leaf visibly grows out of the stem's tip rather
+        // than straddling back over it.
+        let thisLeafSize = leafSize * (0.75 + r3 * 0.5) * pressure
+        let leafCenter = CGPoint(x: stemEnd.x + odx * (thisLeafSize * 0.5),
+                                  y: stemEnd.y + ody * (thisLeafSize * 0.5))
+        let leafAngle = atan2(ody, odx) + .pi / 2 + (r2 - 0.5) * 0.3
+        let leaf = leafPath(center: leafCenter, size: thisLeafSize, rotation: leafAngle)
+        context.fill(leaf, with: .color(line.colorB))
+    }
+}
+
+/// Rotates a color's hue by the given number of degrees, keeping a sane
+/// saturation/brightness floor so a fully achromatic (black/white/gray)
+/// starting color still produces a visible, colorful rotation rather than
+/// silently staying gray the whole way.
+private func hueShifted(_ color: Color, degrees: CGFloat) -> Color {
+    let uic = UIColor(color)
+    var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+    uic.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+    let sat = max(s, 0.6)
+    let bri = max(b, 0.85)
+    var newHue = h + degrees / 360.0
+    newHue -= floor(newHue)  // wrap into 0..<1
+    return Color(hue: Double(newHue), saturation: Double(sat), brightness: Double(bri), opacity: Double(a))
+}
+
+private func drawRainbowLine(_ line: DrawingLine, in context: inout GraphicsContext) {
+    // Continuous hue rotation along the stroke's arc length, starting from the
+    // user's selected color's own hue. Deterministic per-arc-length (accumulated
+    // distance travelled, not a fraction of the stroke's still-growing point
+    // count), so it's stable under redraw — same "no changes after it's laid
+    // down" rule as every other pen this session. No second color needed —
+    // the pen generates its own spectrum from the one color already selected.
+    let baseW = line.lineWidth
+    let count = line.points.count
+    if count == 1 {
+        let pt = line.points[0]
+        context.fill(Path(ellipseIn: CGRect(x: pt.x - baseW/2, y: pt.y - baseW/2, width: baseW, height: baseW)), with: .color(line.color))
+        return
+    }
+    // Degrees of hue rotation per unit of arc length — tied to the pen's own
+    // thickness (like every spacing constant elsewhere in this file) so the
+    // cycle rate feels consistent whether the pen is thin or thick.
+    let degreesPerUnit: CGFloat = 360.0 / (baseW * 24.0)
+
+    var arcLen: CGFloat = 0
+    for i in 1..<count {
+        let p0 = line.points[i-1], p1 = line.points[i]
+        arcLen += hypot(p1.x - p0.x, p1.y - p0.y)
+        let taper = strokeTaper(i: i, count: count, taperFraction: 0.2, suppressTail: true, suppressHead: true)
+        let w = baseW * max(0.08, taper) * pressureAt(i, in: line)
+        let color = hueShifted(line.color, degrees: arcLen * degreesPerUnit)
+        var seg = Path()
+        seg.move(to: p0)
+        seg.addLine(to: p1)
+        context.stroke(seg, with: .color(color), style: StrokeStyle(lineWidth: w, lineCap: .round, lineJoin: .round))
+    }
+}
+
+private func drawSmokeLine(_ line: DrawingLine, in context: inout GraphicsContext) {
+    // Big, soft, heavily-overlapping translucent puffs — reuses Airbrush's own
+    // radial-gradient-blob technique (see drawAirbrushLine's own comment on why:
+    // a native GPU-shaded fill per blob, not an expensive off-screen blur layer
+    // that would have to re-run on every redraw), just scaled up to cloud-puff
+    // size with a softer, more gradual falloff and lower per-blob opacity, so
+    // many overlapping puffs build up into a hazy drift rather than Airbrush's
+    // finer, more solid coverage.
+    let baseW = line.lineWidth
+    let count = line.points.count
+    let radius = baseW * 2.4
+
+    func smokeHash(_ a: Int, _ b: Int) -> UInt64 {
+        var s = UInt64(bitPattern: Int64(a)) &* 2654435761 &+ UInt64(bitPattern: Int64(b)) &* 40503
+        s ^= s >> 16
+        s = s &* 0x45d9f3b
+        s ^= s >> 16
+        return s
+    }
+
+    func drawPuff(center: CGPoint, radius puffR: CGFloat, opacity: Double) {
+        guard puffR > 0 else { return }
+        let path = Path(ellipseIn: CGRect(x: center.x - puffR, y: center.y - puffR, width: puffR*2, height: puffR*2))
+        let gradient = Gradient(stops: [
+            .init(color: line.color.opacity(opacity), location: 0),
+            .init(color: line.color.opacity(opacity * 0.5), location: 0.45),
+            .init(color: line.color.opacity(opacity * 0.15), location: 0.75),
+            .init(color: line.color.opacity(0), location: 1)
+        ])
+        context.fill(path, with: .radialGradient(gradient, center: center, startRadius: 0, endRadius: puffR))
+    }
+
+    if count == 1 {
+        let pt = line.points[0]
+        let r = baseW * 1.6 * pressureAt(0, in: line)
+        drawPuff(center: pt, radius: r, opacity: 0.35)
+        return
+    }
+    for i in 1..<count {
+        let p0 = line.points[i-1], p1 = line.points[i]
+        let ddx = p1.x - p0.x, ddy = p1.y - p0.y
+        let speed = sqrt(ddx*ddx + ddy*ddy)
+        let puffCount = max(1, Int(3 - speed * 0.15))
+        let pressure = pressureAt(i, in: line)
+        for k in 0..<puffCount {
+            let s = smokeHash(i, k)
+            let angle = CGFloat(s & 0xFFFF) / 65535.0 * .pi * 2
+            let r = radius * CGFloat((s >> 16) & 0xFFFF) / 65535.0
+            let cx = p1.x + r * cos(angle)
+            let cy = p1.y + r * sin(angle)
+            let puffR = baseW * (1.1 + CGFloat((s >> 32) & 0xFF) / 500.0) * pressure
+            let opacity = 0.18 + CGFloat((s >> 40) & 0xFF) / 1275.0
+            drawPuff(center: CGPoint(x: cx, y: cy), radius: puffR, opacity: opacity)
+        }
+    }
+}
+
+private func drawLadderLine(_ line: DrawingLine, in context: inout GraphicsContext) {
+    // Two parallel rails (line.color) following the stroke path, with straight
+    // perpendicular rungs (line.colorB) crossing between them at arc-length
+    // intervals — the same core+ornament convention as Hairy's core+hairs /
+    // Thorns' core+spikes, just two rails instead of one core, and rungs
+    // spanning rail-to-rail instead of radiating outward. Uses the same wider
+    // lo/hi direction-sampling window as Braid/Hairy/Thorns/Trim/Tube for the
+    // perpendicular offset direction.
+    let baseW = line.lineWidth
+    let count = line.points.count
+    if count == 1 {
+        let pt = line.points[0]
+        context.fill(Path(ellipseIn: CGRect(x: pt.x - baseW/2, y: pt.y - baseW/2, width: baseW, height: baseW)), with: .color(line.color))
+        return
+    }
+    let railOffset  = baseW * 0.55
+    let railW       = baseW * 0.22
+    let rungW       = baseW * 0.16
+    let rungSpacing = baseW * 1.4
+    // Touch-down/lift-off jitter packs several near-duplicate (not
+    // bit-identical) points at almost the same spot at either end of a
+    // stroke. Drawing every one of those as its own tiny round-capped
+    // segment showed up as a small filled dot, and since there are two
+    // rails offset to either side, a whole cluster of these tiny dots (one
+    // cluster per rail) appeared right at the ends, reading as "a circle of
+    // dots the width of the ladder." Skipping any ACTUAL adjacent-point
+    // segment shorter than a small floor filters out that jitter without
+    // affecting any real, deliberate movement.
+    //
+    // Bug: this floor used to scale with baseW (`baseW * 0.15`). Real
+    // touch-sample spacing between adjacent points is a property of the
+    // input hardware's sampling rate — it doesn't get bigger just because a
+    // thicker pen is selected. So a THIN pen's tiny floor was harmless, but
+    // a THICK pen's floor grew past the normal gap between real touch
+    // points and started rejecting genuine segments everywhere, not just
+    // jitter — at size ~5 the rails ("sides") started skipping here and
+    // there, and by ~6 nearly every segment was rejected, leaving only the
+    // rungs (which were never gated by this scaled check) visible. Fixed to
+    // a small FIXED value, independent of pen thickness.
+    let minSegLen: CGFloat = 1.2
+    // Bug (found after the above): this floor was still being checked
+    // against EVERY segment in the whole stroke, not just the ones actually
+    // near the ends where touch-down/lift-off jitter lives. Real segment
+    // spacing depends on how much ground the touch covers between samples —
+    // draw fast and consecutive points are naturally far apart, draw slow
+    // and they're naturally close together throughout the ENTIRE stroke,
+    // not just at the tips. Applying minSegLen everywhere meant a slow,
+    // careful stroke could have most or all of its real, intentional
+    // segments silently dropped ("disappears when drawing very slow, fine
+    // when fast" — exactly this). Fixed: the skip only applies within a
+    // small physical radius of the stroke's actual first/last point — the
+    // true jitter zone — never in the middle, no matter how slowly that
+    // middle was drawn. `jitterZoneRadius` is a first guess (not measured
+    // against real touch-down jitter spread on a device), easy to retune.
+    let jitterZoneRadius: CGFloat = 4.0
+
+    // Two rails — segment-by-segment for pressure response, same convention
+    // as Hairy/Thorns' core stroke (cheap here: only 2 rails, not Tube's
+    // up-to-25-line case that needed a single-continuous-Path optimization).
+    // No taper — same rule as every other pen this session.
+    for i in 1..<count {
+        let lo = max(0, i-1), hi = min(count-1, i+1)
+        let ddx = line.points[hi].x - line.points[lo].x
+        let ddy = line.points[hi].y - line.points[lo].y
+        let dlen = hypot(ddx, ddy)
+        guard dlen > 0 else { continue }
+        let nx = -ddy / dlen, ny = ddx / dlen
+        // Bug: this used to gate on `dlen` (the WIDE lo/hi window, i-1 to
+        // i+1 — two segments' worth of distance, used above only to smooth
+        // direction jitter) instead of the actual segment being drawn here
+        // (i-1 to i). That wide window can legitimately read as "short"
+        // during completely ordinary slow/careful drawing (lots of closely
+        // spaced points), which was incorrectly skipping real, visible rail
+        // segments scattered throughout a normal stroke — not just the
+        // touch-jitter clusters at the very ends this was meant to catch.
+        // Fixed: check the real adjacent-point distance instead.
+        let segLen = hypot(line.points[i].x - line.points[i-1].x, line.points[i].y - line.points[i-1].y)
+        // Only reject a short segment if it's actually near the stroke's
+        // real start or end (the true jitter zone) — never in the middle,
+        // no matter how slowly the middle was drawn. See jitterZoneRadius's
+        // doc comment above for why a blanket check was wrong.
+        let distFromStart = hypot(line.points[i].x - line.points[0].x, line.points[i].y - line.points[0].y)
+        let distFromEnd = hypot(line.points[i].x - line.points[count-1].x, line.points[i].y - line.points[count-1].y)
+        let inJitterZone = distFromStart < jitterZoneRadius || distFromEnd < jitterZoneRadius
+        if inJitterZone {
+            guard segLen > minSegLen else { continue }
+        }
+        let pressure = pressureAt(i, in: line)
+        let w = railW * pressure
+
+        var railA = Path()
+        railA.move(to: CGPoint(x: line.points[i-1].x + nx * railOffset, y: line.points[i-1].y + ny * railOffset))
+        railA.addLine(to: CGPoint(x: line.points[i].x + nx * railOffset, y: line.points[i].y + ny * railOffset))
+        context.stroke(railA, with: .color(line.color), style: StrokeStyle(lineWidth: w, lineCap: .round, lineJoin: .round))
+
+        var railB = Path()
+        railB.move(to: CGPoint(x: line.points[i-1].x - nx * railOffset, y: line.points[i-1].y - ny * railOffset))
+        railB.addLine(to: CGPoint(x: line.points[i].x - nx * railOffset, y: line.points[i].y - ny * railOffset))
+        context.stroke(railB, with: .color(line.color), style: StrokeStyle(lineWidth: w, lineCap: .round, lineJoin: .round))
+    }
+
+    // Rungs — straight cross-bars spanning rail to rail, at arc-length
+    // intervals, same placement convention as Hairy's hairs / Thorns' spikes.
+    var arcLen = [CGFloat](repeating: 0, count: count)
+    for i in 1..<count {
+        arcLen[i] = arcLen[i-1] + hypot(line.points[i].x - line.points[i-1].x, line.points[i].y - line.points[i-1].y)
+    }
+    var nextRungAt: CGFloat = rungSpacing * 0.5
+    for i in 0..<count {
+        guard arcLen[i] >= nextRungAt else { continue }
+        nextRungAt += rungSpacing
+        let lo = max(0, i-1), hi = min(count-1, i+1)
+        let ddx = line.points[hi].x - line.points[lo].x
+        let ddy = line.points[hi].y - line.points[lo].y
+        let dlen = hypot(ddx, ddy)
+        guard dlen > 0 else { continue }
+        let nx = -ddy / dlen, ny = ddx / dlen
+        let pressure = pressureAt(i, in: line)
+        let pt = line.points[i]
+        var rung = Path()
+        rung.move(to: CGPoint(x: pt.x + nx * railOffset, y: pt.y + ny * railOffset))
+        rung.addLine(to: CGPoint(x: pt.x - nx * railOffset, y: pt.y - ny * railOffset))
+        context.stroke(rung, with: .color(line.colorB), style: StrokeStyle(lineWidth: rungW * pressure, lineCap: .round))
+    }
+}
+
+/// Chain-link pattern — stadium/capsule-shaped "links" strung along the path
+/// at arc-length intervals, ALL aligned with the local travel direction (no
+/// perpendicular rotation — a true interlocking 3D chain look isn't
+/// achievable with simple 2D shapes, so this settles for a row of
+/// overlapping hollow rings that all follow the stroke, per direct
+/// feedback after the alternating-perpendicular version read as "a series
+/// of ovals, horiz then vertic" rather than a chain). Hollow center
+/// (stroked outline, not filled) so each link actually looks like a ring
+/// rather than a solid bead. Colors alternate link-to-link between the two
+/// Pen Studio colors — the two chosen colors ARE the pattern, same
+/// convention as Confetti/Bubble/Stars, rather than a single core + colorB
+/// accent the way Vine/Ladder use their second color.
+private func chainLinkPath(center: CGPoint, length: CGFloat, width: CGFloat, rotation: CGFloat) -> Path {
+    let rect = CGRect(x: -length / 2, y: -width / 2, width: length, height: width)
+    let link = Path(roundedRect: rect, cornerRadius: width / 2)
+    let transform = CGAffineTransform(rotationAngle: rotation)
+        .concatenating(CGAffineTransform(translationX: center.x, y: center.y))
+    return link.applying(transform)
+}
+
+private func drawChainLine(_ line: DrawingLine, in context: inout GraphicsContext) {
+    // Real interlocking (over/under/over/under, the rightmost hand-drawn
+    // reference) isn't achievable with flat 2D shapes without genuinely
+    // faking perspective per link — not attempted. Instead this follows the
+    // simpler reference that was confirmed to read as a chain: every OTHER
+    // link is drawn edge-on as a plain straight line (line.colorB) instead
+    // of a full ring, alternating with a full oval ring (line.color) —
+    // "ring, edge-on connector, ring, edge-on connector, ..." — both always
+    // aligned with the local travel direction. All-oval, same-orientation
+    // links (the first attempt) just looked like a row of separate,
+    // unconnected pills; the connector line is what visually ties each ring
+    // to the next.
+    let baseW = line.lineWidth
+    let count = line.points.count
+    let ringLen      = baseW * 1.8
+    let ringWidth    = baseW * 0.9
+    let ringStrokeW  = baseW * 0.24
+    // Both trimmed 10% shorter than their first pass — the rendered link
+    // was reading as too long overall.
+    let connectorLen = ringLen * 0.55 * 0.9
+    let connectorW   = baseW * 0.38
+    // The ring is always drawn at exactly its own slot size — it never
+    // grows past its own boundary, so rings never overlap each other or
+    // eat into the link's territory. The LINK is the one that reaches
+    // past its own slot, back into the ring on each side (like a real
+    // chain link passing through the ring's opening) — that's what
+    // creates the overlap, not an oversized ring.
+    let linkOverlapPerSide = ringLen * 0.35 * 0.9
+
+    if count == 1 {
+        let pt = line.points[0]
+        context.stroke(chainLinkPath(center: pt, length: ringLen, width: ringWidth, rotation: 0),
+                        with: .color(line.color), style: StrokeStyle(lineWidth: ringStrokeW))
+        return
+    }
+
+    var arcLen = [CGFloat](repeating: 0, count: count)
+    for i in 1..<count {
+        arcLen[i] = arcLen[i-1] + hypot(line.points[i].x - line.points[i-1].x,
+                                         line.points[i].y - line.points[i-1].y)
+    }
+    let totalLen = arcLen[count - 1]
+
+    // First sampled point whose running arc length has reached `target` —
+    // same nearest-sample convention (no interpolation) as every other
+    // arc-length-spaced ornament pen in this file (Hearts/Sparkle/Ladder's
+    // rungs), just factored into a helper since this pen needs to look it
+    // up for both ring centers and connector endpoints.
+    func sampleIndex(at target: CGFloat) -> Int {
+        for i in 0..<count where arcLen[i] >= target { return i }
+        return count - 1
+    }
+    func tangentAngle(at i: Int) -> CGFloat {
+        let lo = max(0, i-1), hi = min(count-1, i+1)
+        let ddx = line.points[hi].x - line.points[lo].x
+        let ddy = line.points[hi].y - line.points[lo].y
+        return hypot(ddx, ddy) > 0 ? atan2(ddy, ddx) : 0
+    }
+
+    var pos: CGFloat = 0
+    while pos < totalLen {
+        // Ring — a full oval outline centered on this slot, oriented to the
+        // local travel direction, in line.color.
+        let ringCenterTarget = pos + ringLen * 0.5
+        if ringCenterTarget <= totalLen {
+            let ci = sampleIndex(at: ringCenterTarget)
+            let pressure = pressureAt(ci, in: line)
+            let rotation = tangentAngle(at: ci)
+            // Ring's own length/width are NOT pressure-scaled — they're
+            // sized to exactly fill this slot so the ring's tip always
+            // reaches the link's start point regardless of pressure.
+            // Scaling the shape itself (not just its outline thickness)
+            // shrinks the ring around its fixed center, pulling its tips
+            // back from the slot boundary and opening a pressure-dependent
+            // gap between ring and link — only the outline's stroke width
+            // should respond to pressure, not the ring's footprint. The
+            // ring is always drawn at exactly `ringLen` — its own slot
+            // size — so it never overlaps a neighboring ring.
+            context.stroke(chainLinkPath(center: line.points[ci], length: ringLen, width: ringWidth, rotation: rotation),
+                            with: .color(line.color), style: StrokeStyle(lineWidth: ringStrokeW * pressure))
+        }
+        pos += ringLen
+
+        // Link — the "edge-on" connector: just a straight segment, in
+        // line.colorB. Drawn LONGER than its own slot, reaching back
+        // `linkOverlapPerSide` into the ring before it and forward the same
+        // amount into the ring after it (like a real link passing through
+        // each ring's opening) — this is what creates the overlap. The
+        // ring itself never grows to compensate; only the link reaches.
+        let linkStartTarget = max(0, pos - linkOverlapPerSide)
+        let linkEndTarget = min(pos + connectorLen + linkOverlapPerSide, totalLen)
+        let startI = sampleIndex(at: linkStartTarget)
+        let endI = sampleIndex(at: linkEndTarget)
+        if endI > startI {
+            var seg = Path()
+            seg.move(to: line.points[startI])
+            seg.addLine(to: line.points[endI])
+            let pressure = pressureAt(startI, in: line)
+            context.stroke(seg, with: .color(line.colorB),
+                            style: StrokeStyle(lineWidth: connectorW * pressure, lineCap: .round))
+        }
+        pos += connectorLen
+    }
+}
+
 private func drawWatercolorLine(_ line: DrawingLine, in context: inout GraphicsContext) {
     // Multiple semi-transparent passes: wide soft wash + medium body + thin edge darkening
     let baseW = line.lineWidth
@@ -1868,38 +2446,54 @@ private func drawDualToneLine(_ line: DrawingLine, style: DualToneStyle, in cont
         let trimSpacing = baseW * 0.36   // brought closer per feedback — was 0.55
         let trimBlur   = baseW * 0.12
 
-        // Outer two lines — blurred, colorB. Both drawn inside one
-        // drawLayer/blur scope so all their overlapping segments
-        // composite into one solid shape *before* the blur is applied,
-        // rather than blurring each short round-capped segment
-        // individually (which would show seams/scalloping).
+        // Outer two lines — blurred, colorB. Performance fix: this used to
+        // re-stroke a fresh little Path for EVERY point-to-point segment
+        // (up to 2×(count-1) `layer.stroke` calls) inside one drawLayer/blur
+        // scope — cheap for a short stroke, but `DrawingLayerCanvas`
+        // re-runs every past line's render function on every canvas
+        // redraw (e.g. every touch-move while drawing something else
+        // entirely on the same layer), so a long, heavily-scribbled Trim
+        // stroke turned into an expensive off-screen Gaussian blur over a
+        // huge multi-hundred-segment layer, repeated every frame — the
+        // exact same bug class Airbrush's original blur-per-blob
+        // implementation had (see that pen's history). Fixed the same way
+        // Tube was: build ONE continuous Path per rail across the whole
+        // stroke, then stroke each rail exactly once — 2 stroke calls
+        // total, independent of stroke length, instead of growing with it.
+        // Trade-off (same one Tube already accepted): a single
+        // Path+StrokeStyle stroke can't vary its own width along its
+        // length, so the outer lines' width is now fixed rather than
+        // pressure-reactive — but each point's PERPENDICULAR OFFSET (how
+        // far the outer lines sit from the center line) is baked into the
+        // path's geometry itself, not the stroke style, so that part still
+        // responds to pressure per point same as before.
         context.drawLayer { layer in
             layer.addFilter(.blur(radius: max(0.5, trimBlur)))
-            for i in 1..<count {
-                let p0 = line.points[i-1], p1 = line.points[i]
+            var left = Path()
+            var right = Path()
+            for i in 0..<count {
                 let lo = max(0, i-1), hi = min(count-1, i+1)
                 let dx = line.points[hi].x - line.points[lo].x
                 let dy = line.points[hi].y - line.points[lo].y
                 let len = hypot(dx, dy)
-                guard len > 0 else { continue }
-                let nx = -dy/len, ny = dx/len
-                // No taper — same rule as every other pen this session.
-                let taper = strokeTaper(i: i, count: count, taperFraction: 0.15, suppressTail: true, suppressHead: true)
-                let w = trimLineW * max(0.15, taper) * pressureAt(i, in: line)
-                let off = trimSpacing * max(0.15, taper) * pressureAt(i, in: line)
-
-                var left = Path()
-                left.move(to: CGPoint(x: p0.x - nx*off, y: p0.y - ny*off))
-                left.addLine(to: CGPoint(x: p1.x - nx*off, y: p1.y - ny*off))
-                layer.stroke(left, with: .color(line.colorB),
-                             style: StrokeStyle(lineWidth: w, lineCap: .round, lineJoin: .round))
-
-                var right = Path()
-                right.move(to: CGPoint(x: p0.x + nx*off, y: p0.y + ny*off))
-                right.addLine(to: CGPoint(x: p1.x + nx*off, y: p1.y + ny*off))
-                layer.stroke(right, with: .color(line.colorB),
-                             style: StrokeStyle(lineWidth: w, lineCap: .round, lineJoin: .round))
+                let nx = len > 0 ? -dy/len : 0
+                let ny = len > 0 ? dx/len : 0
+                let off = trimSpacing * pressureAt(i, in: line)
+                let pt = line.points[i]
+                let lp = CGPoint(x: pt.x - nx*off, y: pt.y - ny*off)
+                let rp = CGPoint(x: pt.x + nx*off, y: pt.y + ny*off)
+                if i == 0 {
+                    left.move(to: lp)
+                    right.move(to: rp)
+                } else {
+                    left.addLine(to: lp)
+                    right.addLine(to: rp)
+                }
             }
+            layer.stroke(left, with: .color(line.colorB),
+                         style: StrokeStyle(lineWidth: trimLineW, lineCap: .round, lineJoin: .round))
+            layer.stroke(right, with: .color(line.colorB),
+                         style: StrokeStyle(lineWidth: trimLineW, lineCap: .round, lineJoin: .round))
         }
 
         // Middle line — crisp, colorA, drawn on top of the blurred pair.

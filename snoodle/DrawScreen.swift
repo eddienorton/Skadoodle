@@ -688,17 +688,25 @@ struct CanvasColorPickerView: View {
 /// without re-tuning grid column counts / card sizes every time a pen is
 /// added (see the old 6-column-grid comment history in PenStudioSheet for how
 /// much churn that caused — a new pen just gets appended to its category's
-/// array now, no layout math involved). Dual Tone is its own case rather than
-/// a plain PenType entry since it already has its own dedicated sub-picker UI.
+/// array now, no layout math involved).
+///
+/// There used to be a 4th "Dual Tone" category with its own dedicated
+/// sub-picker UI — removed. Whether a pen needs a second color turned out to
+/// be an orthogonal property (see PenType.usesSecondColor), not a visual
+/// category: several of the old Dual Tone sub-styles are visually just as
+/// much "Pattern" or "Basic" pens as anything already living there (Confetti/
+/// Splatter already proved this — both use colorB internally while filed
+/// under Pattern the whole time). Categories are purely about the kind of
+/// mark now; color count shows up as a contextual second-color row in the
+/// sheet whenever the selected pen needs one, regardless of tab.
 enum PenCategory: Hashable {
-    case basic, paint, pattern, dualTone
+    case basic, paint, pattern
 
     var displayName: String {
         switch self {
         case .basic:    return "Basic"
         case .paint:    return "Paint"
         case .pattern:  return "Pattern"
-        case .dualTone: return "Dual Tone"
         }
     }
 
@@ -707,7 +715,6 @@ enum PenCategory: Hashable {
         case .basic:    return "pencil"
         case .paint:    return "paintpalette"
         case .pattern:  return "square.grid.2x2"
-        case .dualTone: return "circle.righthalf.filled"
         }
     }
 }
@@ -736,26 +743,45 @@ struct CategoryTabChip: View {
 struct PenStudioSheet: View {
     @Binding var penType: PenType
     @Binding var colorB: Color
+    // Read-only — the preview should reflect whatever the canvas's actual
+    // current pen color is, but Pen Studio has no reason to ever change it
+    // itself, so this is a plain value, not a Binding.
+    let currentColor: Color
     @Environment(\.dismiss) var dismiss
 
-    // Local state for dual tone sub-selection
-    @State private var selectedDualStyle: DualToneStyle = .gradient
     @State private var recentColors: [Color] = RecentColors.load()
+    @State private var recentColorsB: [Color] = RecentColors.load()
     @State private var showColorBPicker = false
     @State private var selectedCategory: PenCategory = .basic
 
-    // Pens grouped by category instead of one flat grid — see PenCategory's
-    // doc comment above for why. Adding a new pen is just appending it to
+    // Pens grouped by category — see PenCategory's doc comment above for why,
+    // and for why the former Dual Tone styles are redistributed here rather
+    // than living in their own tab. Adding a new pen is just appending it to
     // the right array here; no grid/column math to re-tune. categoryOrder
     // controls tab display order (dictionaries have no stable order of
-    // their own). Dual Tone isn't in this dict — it's handled as its own
-    // branch in body since it already has its own dedicated sub-picker UI.
+    // their own).
     private let penCategories: [PenCategory: [PenType]] = [
-        .basic:   [.pencil, .ink, .marker, .chalk, .calligraphy, .neon],
-        .paint:   [.brush, .watercolor, .spray, .airbrush],
-        .pattern: [.dotted, .confetti, .dashed, .hearts, .sparkle, .splatter]
+        .basic:   [.pencil, .ink, .marker, .chalk, .calligraphy, .neon,
+                   .gradient, .alternating, .reactive, .rainbow],
+        .paint:   [.brush, .watercolor, .spray, .airbrush, .smoke,
+                   .split, .trim, .tube],
+        // Ordered by most-often-used per direct instruction. Bubble and Stars
+        // weren't in that list — appended at the end rather than dropped, so
+        // neither pen disappears from the picker; move them wherever they
+        // should actually rank whenever that's decided.
+        .pattern: [.braid, .hairy, .thorns, .vine, .ladder, .chain,
+                   .splatter, .confetti, .hearts, .sparkle, .dotted, .dashed,
+                   .bubble, .stars]
     ]
-    private let categoryOrder: [PenCategory] = [.basic, .paint, .pattern, .dualTone]
+    private let categoryOrder: [PenCategory] = [.basic, .paint, .pattern]
+    // Stable anchor tagged on an invisible leading spacer in the pen-card
+    // row, so switching to a tab where the selected pen ISN'T present can
+    // explicitly reset the row back to its start — otherwise the ScrollView
+    // just keeps whatever raw scroll offset was left over from the
+    // previously-viewed tab (nothing resets it on its own), which read as
+    // "the new tab scrolled to the same spot the old one was on" even
+    // though nothing in it is actually selected.
+    private let penRowStartID = "penRowStart"
 
     var body: some View {
         NavigationView {
@@ -769,25 +795,27 @@ struct PenStudioSheet: View {
                                 CategoryTabChip(category: cat, isSelected: selectedCategory == cat)
                                     .onTapGesture {
                                         withAnimation(.easeInOut(duration: 0.2)) { selectedCategory = cat }
-                                        if cat == .dualTone {
-                                            penType = .dualTone(selectedDualStyle)
-                                            UserDefaults.standard.set("dualtone", forKey: "lastPenTypeName")
-                                            UserDefaults.standard.set(selectedDualStyle.rawValue, forKey: "lastDualToneStyle")
-                                        }
                                     }
                             }
                         }
                         .padding(.horizontal, 20)
                     }
 
-                    // MARK: Selected category content
-                    if selectedCategory == .dualTone {
-                        dualToneContent
-                    } else {
+                    // MARK: Selected category content — same card grid for every
+                    // tab now; there's no longer a special-cased Dual Tone branch.
+                    // Wrapped in its own ScrollViewReader (mirrors the pen-color
+                    // row's own scroll-to-start pattern below) so the currently
+                    // selected pen scrolls into view instead of leaving it
+                    // selected-but-invisible off to the right on reopen.
+                    ScrollViewReader { penRowProxy in
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 14) {
+                                // Invisible leading anchor — see penRowStartID's
+                                // doc comment above for why this exists.
+                                Color.clear.frame(width: 0, height: 0).id(penRowStartID)
                                 ForEach(penCategories[selectedCategory] ?? [], id: \.displayName) { pen in
-                                    PenTypeCard(pen: pen, isSelected: penTypesMatch(penType, pen))
+                                    PenTypeCard(pen: pen, isSelected: penType == pen)
+                                        .id(pen.displayName)
                                         .onTapGesture {
                                             penType = pen
                                             UserDefaults.standard.set(pen.displayName.lowercased(), forKey: "lastPenTypeName")
@@ -797,10 +825,55 @@ struct PenStudioSheet: View {
                             .padding(.horizontal, 20)
                             .padding(.vertical, 4)
                         }
+                        // A single .task(id:) replaces the previous separate
+                        // .onAppear + .onChange(of: selectedCategory) pair —
+                        // those two each independently deferred their own
+                        // scrollTo via DispatchQueue.main.async, and could
+                        // both end up queued (row's own onAppear firing before
+                        // the sheet's outer .onAppear has corrected
+                        // selectedCategory, then onChange firing again a
+                        // moment later once it does). Two scrollTo calls
+                        // landing close together — one aimed at a not-yet-
+                        // correct target — could cut the real scroll short,
+                        // which is what left Stars (last card in a long row)
+                        // only partway into view instead of fully revealed.
+                        // .task(id: selectedCategory) runs once on first
+                        // appearance AND automatically cancels + restarts
+                        // whenever selectedCategory changes — so there's only
+                        // ever one in-flight scroll attempt at a time, never
+                        // two racing. The short sleep gives SwiftUI a moment
+                        // to finish laying out this category's cards (and to
+                        // let a fast follow-up category change cancel this
+                        // attempt via Task.isCancelled) before scrollPenRow
+                        // reads the CURRENT selectedCategory/penType and
+                        // scrolls — not a stale snapshot from whenever the
+                        // task started.
+                        .task(id: selectedCategory) {
+                            // 0.5s clears the sheet's own presentation-slide-up
+                            // transition (a standard iOS sheet present animation runs
+                            // ~0.3-0.35s) before scrollTo runs — at the original 0.08s,
+                            // scrollTo was landing mid-transition, before the
+                            // ScrollView's real on-screen geometry had settled, and
+                            // silently doing nothing visible even though it was firing
+                            // with the correct target (confirmed via temporary
+                            // [penscroll] diagnostic logging, since removed). Paired
+                            // with the withAnimation(.none) wrap in scrollPenRow.
+                            try? await Task.sleep(nanoseconds: 500_000_000) // 0.5s
+                            guard !Task.isCancelled else { return }
+                            scrollPenRow(penRowProxy)
+                        }
+                    }
+
+                    // MARK: Second color — contextual, not a category. Shows up
+                    // under any pen (in any tab) that actually uses colorB, per
+                    // PenType.usesSecondColor. This is what replaces the old
+                    // dedicated Dual Tone sub-picker.
+                    if penType.usesSecondColor {
+                        secondColorContent
                     }
 
                     // Live preview
-                    PenPreviewStrip(penType: penType, colorB: colorB)
+                    PenPreviewStrip(penType: penType, color: currentColor, colorB: colorB)
                         .padding(.horizontal, 20)
                         .padding(.bottom, 32)
                 }
@@ -819,100 +892,69 @@ struct PenStudioSheet: View {
                 // not always Basic — reopening Pen Studio on, say, Watercolor
                 // should show the Texture tab already selected.
                 selectedCategory = categoryFor(penType)
-                if penType.isDualTone {
-                    selectedDualStyle = penType.dualToneStyle
-                }
                 // Ensure colorB appears selected in the recent list —
                 // it may not be there if it was loaded from the legacy index key
                 // or set before the RecentColors system existed.
-                if !recentColors.contains(where: { $0.isApproximatelyEqual(to: colorB) }) {
-                    recentColors = RecentColors.add(colorB)
+                if !recentColorsB.contains(where: { $0.isApproximatelyEqual(to: colorB) }) {
+                    recentColorsB = RecentColors.add(colorB)
                 }
             }
         }
         // Content is shorter now than the old multi-row grid in every case —
-        // even the Dual Tone tab, since the grid itself no longer sits above
-        // the sub-picker. Estimated, not yet confirmed on a real device (see
-        // standing caveat elsewhere in this file's history) — worth a real
-        // look to see if either detent needs nudging once this is on screen.
-        // Compact detent bumped 300→400 (iPad) / 0.4→0.52 (iPhone) — the first estimate
-        // was too small and clipped PenPreviewStrip at the bottom on the non-Dual-Tone
-        // tabs (category tabs + a card row + the preview strip add up to more height
-        // than a single guess accounted for). Confirmed too short on device.
+        // even when the second-color row is showing, since the grid itself no
+        // longer sits above a separate sub-picker. Estimated, not yet confirmed
+        // on a real device (see standing caveat elsewhere in this file's
+        // history) — worth a real look to see if either detent needs nudging.
+        // Keyed on the selected pen needing a second color now, not on which
+        // category tab is active — the old Dual Tone tab no longer exists, but
+        // a pen using colorB (in any tab) still needs the taller detent.
         .presentationDetents(UIDevice.current.userInterfaceIdiom == .pad
-            ? [.height(selectedCategory == .dualTone ? 480 : 400), .large]
-            : (selectedCategory == .dualTone ? [.fraction(0.62), .large] : [.fraction(0.52), .large]))
-        .frame(minHeight: UIDevice.current.userInterfaceIdiom == .pad ? (selectedCategory == .dualTone ? 480 : 400) : 0)
+            ? [.height(penType.usesSecondColor ? 480 : 400), .large]
+            : (penType.usesSecondColor ? [.fraction(0.62), .large] : [.fraction(0.52), .large]))
+        .frame(minHeight: UIDevice.current.userInterfaceIdiom == .pad ? (penType.usesSecondColor ? 480 : 400) : 0)
         .animation(.easeInOut(duration: 0.2), value: selectedCategory)
+        .animation(.easeInOut(duration: 0.2), value: penType.usesSecondColor)
     }
 
     @ViewBuilder
-    private var dualToneContent: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Dual Tone Style")
+    private var secondColorContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Second Color")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 20)
 
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(DualToneStyle.allCases) { style in
-                            DualToneStyleChip(style: style, isSelected: penType.dualToneStyle == style)
-                                .id(style.id)
-                                .onTapGesture {
-                                    selectedDualStyle = style
-                                    penType = .dualTone(style)
-                                    UserDefaults.standard.set(style.rawValue, forKey: "lastDualToneStyle")
-                                }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    Button { showColorBPicker = true } label: {
+                        ZStack {
+                            Circle().fill(Color(UIColor.secondarySystemBackground))
+                                .frame(width: 36, height: 36)
+                            Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 24))
+                                .foregroundColor(.blue)
                         }
                     }
-                    .padding(.horizontal, 20)
-                }
-                .onAppear {
-                    proxy.scrollTo(penType.dualToneStyle.id, anchor: .center)
-                }
-            }
-
-            // Second color picker
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Second Color")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 20)
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        Button { showColorBPicker = true } label: {
-                            ZStack {
-                                Circle().fill(Color(UIColor.secondarySystemBackground))
-                                    .frame(width: 36, height: 36)
-                                Image(systemName: "plus.circle.fill")
-                                    .font(.system(size: 24))
-                                    .foregroundColor(.blue)
+                    .colorPickerSheet(isPresented: $showColorBPicker, color: $colorB) { picked in
+                        recentColorsB = RecentColors.add(picked)
+                        colorB = picked
+                        saveColorB(picked)
+                    }
+                    ForEach(recentColorsB, id: \.self) { color in
+                        ColorSwatchView(color: color, size: 36,
+                                        isSelected: colorB.isApproximatelyEqual(to: color),
+                                        selectionColor: .purple)
+                            .shadow(color: .black.opacity(0.08), radius: 2)
+                            .onTapGesture {
+                                // No reorder on select — same reasoning as colorCircle above.
+                                // Reorders only when actually used to draw (onStrokeCommitted).
+                                colorB = color
+                                saveColorB(color)
                             }
-                        }
-                        .colorPickerSheet(isPresented: $showColorBPicker, color: $colorB) { picked in
-                            recentColors = RecentColors.add(picked)
-                            colorB = picked
-                            saveColorB(picked)
-                        }
-                        ForEach(recentColors, id: \.self) { color in
-                            ColorSwatchView(color: color, size: 36,
-                                            isSelected: colorB.isApproximatelyEqual(to: color),
-                                            selectionColor: .purple)
-                                .shadow(color: .black.opacity(0.08), radius: 2)
-                                .onTapGesture {
-                                    // No reorder on select — same reasoning as colorCircle above.
-                                    // Reorders only when actually used to draw (onStrokeCommitted).
-                                    colorB = color
-                                    saveColorB(color)
-                                }
-                        }
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
             }
         }
         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -926,29 +968,42 @@ struct PenStudioSheet: View {
         }
     }
 
-    private func penTypesMatch(_ a: PenType, _ b: PenType) -> Bool {
-        switch (a, b) {
-        case (.pencil, .pencil), (.ink, .ink), (.brush, .brush),
-             (.marker, .marker), (.chalk, .chalk),
-             (.neon, .neon), (.spray, .spray),
-             (.watercolor, .watercolor), (.dotted, .dotted),
-             (.calligraphy, .calligraphy), (.confetti, .confetti),
-             (.airbrush, .airbrush), (.dashed, .dashed),
-             (.hearts, .hearts), (.sparkle, .sparkle),
-             (.splatter, .splatter): return true
-        case (.dualTone, .dualTone): return true
-        default: return false
-        }
-    }
-
     private func categoryFor(_ pen: PenType) -> PenCategory {
-        if pen.isDualTone { return .dualTone }
         for cat in categoryOrder {
-            if let pens = penCategories[cat], pens.contains(where: { penTypesMatch($0, pen) }) {
+            if let pens = penCategories[cat], pens.contains(pen) {
                 return cat
             }
         }
         return .basic
+    }
+
+    /// Centers the currently selected pen if it belongs to whichever tab is
+    /// showing right now — otherwise resets the row back to its start. The
+    /// "else reset" half is what a plain scrollTo-the-selected-pen alone was
+    /// missing: without it, switching to a tab that doesn't contain the
+    /// selected pen just leaves the ScrollView sitting at whatever offset the
+    /// PREVIOUS tab happened to be scrolled to, which read as the new tab
+    /// scrolling to "the same spot" even though nothing in it is selected.
+    private func scrollPenRow(_ proxy: ScrollViewProxy) {
+        let inCategory = (penCategories[selectedCategory] ?? []).contains(penType)
+        // withAnimation(.none) deliberately wraps both scrollTo calls — the
+        // sheet's own `.animation(.easeInOut(duration: 0.2), value:
+        // selectedCategory)` modifier (declared on PenStudioSheet's root)
+        // ambiently wraps ANY state-driven change made while it's active,
+        // including a ScrollViewReader's scrollTo — same failure class
+        // already solved once in this codebase for StampMagicMenu's first-
+        // drag-after-open freeze ("inherited SwiftUI animation context...
+        // fixed with withAnimation(.none)"). Forcing .none here removes
+        // scrollTo from that ambient transaction so it can't be silently
+        // absorbed/cancelled by a competing animation. Confirmed working on
+        // device together with the 0.5s task delay above.
+        withAnimation(.none) {
+            if inCategory {
+                proxy.scrollTo(penType.displayName, anchor: .center)
+            } else {
+                proxy.scrollTo(penRowStartID, anchor: .leading)
+            }
+        }
     }
 }
 
@@ -986,34 +1041,10 @@ struct PenTypeCard: View {
     }
 }
 
-struct DualToneStyleChip: View {
-    let style: DualToneStyle
-    let isSelected: Bool
-
-    // Icon now lives on DualToneStyle itself (DrawingEngine.swift) — shared
-    // with PenType.icon's .dualTone case so the main pen button and this
-    // chip row always show the identical icon for a given style.
-    var icon: String { style.icon }
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: icon).font(.system(size: 13))
-            Text(style.rawValue).font(.system(size: 13, weight: .medium))
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(isSelected ? Color.purple : Color(UIColor.secondarySystemBackground))
-        .foregroundColor(isSelected ? .white : .primary)
-        .cornerRadius(20)
-        .overlay(
-            RoundedRectangle(cornerRadius: 20)
-                .stroke(isSelected ? Color.clear : Color.gray.opacity(0.25), lineWidth: 1)
-        )
-    }
-}
 
 struct PenPreviewStrip: View {
     let penType: PenType
+    let color: Color
     let colorB: Color
 
     private func previewLine(in size: CGSize) -> DrawingLine {
@@ -1025,7 +1056,7 @@ struct PenPreviewStrip: View {
         return DrawingLine(
             points: Array(points),
             widths: (0..<points.count).map { _ in CGFloat(12) },
-            color: .purple,
+            color: color,
             lineWidth: 12,
             isEraser: false,
             penType: penType,
@@ -1520,22 +1551,41 @@ struct DrawScreen: View {
 
     func deleteLayerEntry(_ entry: LayerEntry) {
         pushUndoSnapshot()
+        let wasSelected: Bool
+        switch entry {
+        case .drawing(let id): wasSelected = (userSelectedLayerId == id)
+        case .stamp(let id): wasSelected = (selectedStampId == id)
+        }
+        // Capture where the deleted entry sat so, if it was the active selection,
+        // we can select whatever now occupies (or is nearest to) that same spot —
+        // regardless of whether that neighbor is a stamp or a drawing layer. Without
+        // this, deleting the selected entry left the panel with nothing selected.
+        let deletedIdx = layerOrder.firstIndex(where: { $0.id == entry.id })
         switch entry {
         case .drawing(let id):
             layerOrder.removeAll { if case .drawing(let eid) = $0 { return eid == id } else { return false } }
             drawingLayers.removeAll { $0.id == id }
-            if userSelectedLayerId == id {
-                // Select the topmost remaining drawing layer, or nil if none left
-                userSelectedLayerId = layerOrder.reversed().compactMap {
-                    if case .drawing(let lid) = $0 { return lid } else { return nil }
-                }.first
-            }
         case .stamp(let id):
             placedStamps.removeAll { $0.id == id }
             removeStampFromLayerOrder(id)
             if selectedStampId == id { selectedStampId = nil; showStampMagicMenu = false }
         }
         chipSwipeOffsets[entry.id] = 0
+        if wasSelected {
+            selectedStampId = nil
+            userSelectedLayerId = nil
+            pendingInsertAboveStampId = nil
+            if !layerOrder.isEmpty, let idx = deletedIdx {
+                let newIdx = min(idx, layerOrder.count - 1)
+                switch layerOrder[newIdx] {
+                case .drawing(let did):
+                    userSelectedLayerId = did
+                    explicitLayerSelection = true
+                case .stamp(let sid):
+                    activateStamp(id: sid)
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -2091,13 +2141,33 @@ struct DrawScreen: View {
                         pushUndoSnapshot()
                         let newLayer = DrawingLayer()
                         drawingLayers.append(newLayer)
-                        if let selectedId = userSelectedLayerId,
+                        // A selected stamp takes priority over userSelectedLayerId here.
+                        // activateStamp() repurposes userSelectedLayerId to point at the
+                        // drawing layer *above* the tapped stamp (so drawing immediately
+                        // after selecting a stamp lands in the right place) — or leaves it
+                        // untouched/stale if another stamp sits above instead. Neither of
+                        // those reflects "the entry the user just tapped" for insertion
+                        // purposes, so a selected stamp's own index wins when one exists.
+                        if let stampId = selectedStampId,
+                           let stampIdx = layerOrder.firstIndex(where: { $0.id == stampId }) {
+                            layerOrder.insert(.drawing(newLayer.id), at: stampIdx + 1)
+                        } else if let selectedId = userSelectedLayerId,
                            let selIdx = layerOrder.firstIndex(where: { $0.id == selectedId }) {
                             layerOrder.insert(.drawing(newLayer.id), at: selIdx + 1)
                         } else {
                             layerOrder.append(.drawing(newLayer.id))
                         }
                         userSelectedLayerId = newLayer.id
+                        // Mark this as an explicit, already-resolved selection so onBeforeDraw's
+                        // lazy-layer-creation logic doesn't think another new layer is still
+                        // needed on the very next stroke (it checks explicitLayerSelection when
+                        // the stack's top entry is a stamp). Also clear any pending insert-above-
+                        // stamp request left over from activateStamp() — it's now stale, since
+                        // this button already did that insertion; leaving it set caused a second
+                        // layer to be inserted at the same spot on the first stroke, with the
+                        // stroke itself landing in that second (wrong, further-back) layer.
+                        explicitLayerSelection = true
+                        pendingInsertAboveStampId = nil
                         selectedStampId = nil
                         showStampMagicMenu = false
                     } label: {
@@ -2547,8 +2617,6 @@ struct DrawScreen: View {
     @State private var wantsDailySubmit: Bool = false
     @State private var currentPenType: PenType = {
         let penName = UserDefaults.standard.string(forKey: "lastPenTypeName") ?? "pencil"
-        let styleName = UserDefaults.standard.string(forKey: "lastDualToneStyle") ?? "Gradient"
-        let style = DualToneStyle.allCases.first { $0.rawValue == styleName } ?? .gradient
         switch penName {
         case "ink":        return .ink
         case "brush":      return .brush
@@ -2566,7 +2634,43 @@ struct DrawScreen: View {
         case "chevron":    return .sparkle  // legacy persisted last-pen-type name
         case "sparkle":    return .sparkle
         case "splatter":   return .splatter
-        case "dualtone":   return .dualTone(style)
+        // Former Dual Tone sub-styles — now their own flat, directly-persisted names.
+        case "gradient":    return .gradient
+        case "split":       return .split
+        case "reactive":    return .reactive
+        case "alternating": return .alternating
+        case "braid":       return .braid
+        case "trim":        return .trim
+        case "hairy":       return .hairy
+        case "thorns":      return .thorns
+        case "bubble":      return .bubble
+        case "stars":       return .stars
+        case "tube":        return .tube
+        case "vine":        return .vine
+        case "rainbow":     return .rainbow
+        case "smoke":       return .smoke
+        case "ladder":      return .ladder
+        case "chain link":  return .chain  // persisted key is displayName.lowercased(), i.e. "Chain Link" -> "chain link"
+        // Legacy: devices with "dualtone" cached from before the flattening —
+        // read the old separate style-name key and map it onto the matching
+        // new flat case, so an existing user's last-used pen doesn't silently
+        // reset to Pencil.
+        case "dualtone":
+            let styleName = UserDefaults.standard.string(forKey: "lastDualToneStyle") ?? "Gradient"
+            switch styleName {
+            case "Gradient":    return .gradient
+            case "Split":       return .split
+            case "Reactive":    return .reactive
+            case "Alternating": return .alternating
+            case "Braid":       return .braid
+            case "Trim":        return .trim
+            case "Hairy":       return .hairy
+            case "Thorns":      return .thorns
+            case "Bubble":      return .bubble
+            case "Stars":       return .stars
+            case "Tube":        return .tube
+            default:            return .gradient
+            }
         default:           return .pencil
         }
     }()
@@ -3010,7 +3114,7 @@ struct DrawScreen: View {
                 // what guarantees it — not colorB — ends up as the true most-recent (index 0).
                 // colorB still gets promoted (to index 1) since it was genuinely used too, but
                 // it should never be able to bump the primary/current color out of first place.
-                if line.penType.isDualTone {
+                if line.penType.usesSecondColor {
                     recentColors = RecentColors.add(line.colorB)
                 }
                 recentColors = RecentColors.add(line.color)
@@ -3937,7 +4041,7 @@ struct DrawScreen: View {
                                 }
                             }
                             .sheet(isPresented: $showPenStudio) {
-                                PenStudioSheet(penType: $currentPenType, colorB: $dualToneColorB)
+                                PenStudioSheet(penType: $currentPenType, colorB: $dualToneColorB, currentColor: currentColor)
                                     .presentationDragIndicator(.visible)
                             }
                             .sheet(isPresented: $showTextComposer, onDismiss: {
@@ -4521,6 +4625,7 @@ struct WindowPinchView: UIViewRepresentable {
     var onStampDragEnd: ((UUID) -> Void)? = nil   // called after long-press drag ends; re-shows menu
     var onStampPanBegan: (() -> Void)? = nil       // instant-drag: push undo on first move
     var onStampPanMove: ((UUID, CGPoint) -> Void)? = nil  // instant-drag: update stamp position
+    var onStampPanEnded: (() -> Void)? = nil       // instant-drag: fires on lift, for palette-restore
     var onStampTap: ((UUID) -> Void)? = nil
     var onCanvasTap: (() -> Void)? = nil
     var onBeforeStampChange: (() -> Void)? = nil
@@ -4922,6 +5027,7 @@ struct WindowPinchView: UIViewRepresentable {
                 stampPanStampId = nil
                 stampPanStartLoc = nil
                 stampPanStartPos = nil
+                parent.onStampPanEnded?()
             default: break
             }
         }

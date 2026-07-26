@@ -273,8 +273,6 @@ struct DoodleStampCreatorView: View {
     // Pen
     @State private var currentPenType: PenType = {
         let name = UserDefaults.standard.string(forKey: "doodleLastPenTypeName") ?? "pencil"
-        let styleName = UserDefaults.standard.string(forKey: "doodleLastDualToneStyle") ?? "Gradient"
-        let style = DualToneStyle.allCases.first { $0.rawValue == styleName } ?? .gradient
         switch name {
         case "ink":        return .ink
         case "brush":      return .brush
@@ -292,7 +290,43 @@ struct DoodleStampCreatorView: View {
         case "chevron":    return .sparkle  // legacy persisted last-pen-type name
         case "sparkle":    return .sparkle
         case "splatter":   return .splatter
-        case "dualtone":   return .dualTone(style)
+        // Former Dual Tone sub-styles — now their own flat, directly-persisted names.
+        case "gradient":    return .gradient
+        case "split":       return .split
+        case "reactive":    return .reactive
+        case "alternating": return .alternating
+        case "braid":       return .braid
+        case "trim":        return .trim
+        case "hairy":       return .hairy
+        case "thorns":      return .thorns
+        case "bubble":      return .bubble
+        case "stars":       return .stars
+        case "tube":        return .tube
+        case "vine":        return .vine
+        case "rainbow":     return .rainbow
+        case "smoke":       return .smoke
+        case "ladder":      return .ladder
+        case "chain link":  return .chain  // persisted key is displayName.lowercased(), i.e. "Chain Link" -> "chain link"
+        // Legacy: devices with "dualtone" cached from before the flattening —
+        // read the old separate style-name key and map it onto the matching
+        // new flat case, so an existing user's last-used pen doesn't silently
+        // reset to Pencil.
+        case "dualtone":
+            let styleName = UserDefaults.standard.string(forKey: "doodleLastDualToneStyle") ?? "Gradient"
+            switch styleName {
+            case "Gradient":    return .gradient
+            case "Split":       return .split
+            case "Reactive":    return .reactive
+            case "Alternating": return .alternating
+            case "Braid":       return .braid
+            case "Trim":        return .trim
+            case "Hairy":       return .hairy
+            case "Thorns":      return .thorns
+            case "Bubble":      return .bubble
+            case "Stars":       return .stars
+            case "Tube":        return .tube
+            default:            return .gradient
+            }
         default:           return .pencil
         }
     }()
@@ -441,14 +475,13 @@ struct DoodleStampCreatorView: View {
                 }
             }
             .sheet(isPresented: $showPenStudio, onDismiss: {
-                if currentPenType.isDualTone {
-                    UserDefaults.standard.set("dualtone", forKey: "doodleLastPenTypeName")
-                    UserDefaults.standard.set(currentPenType.dualToneStyle.rawValue, forKey: "doodleLastDualToneStyle")
-                } else {
-                    UserDefaults.standard.set(currentPenType.displayName.lowercased(), forKey: "doodleLastPenTypeName")
-                }
+                // Former Dual Tone styles are now plain flat PenType cases, so
+                // the same generic write already used for every other pen just
+                // works here too — no more special-casing a "dualtone" name +
+                // separate style key.
+                UserDefaults.standard.set(currentPenType.displayName.lowercased(), forKey: "doodleLastPenTypeName")
             }) {
-                PenStudioSheet(penType: $currentPenType, colorB: $dualToneColorB)
+                PenStudioSheet(penType: $currentPenType, colorB: $dualToneColorB, currentColor: currentColor)
                     .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: $showTextComposer, onDismiss: {
@@ -641,7 +674,7 @@ struct DoodleStampCreatorView: View {
                 // Add colorB FIRST, then the primary color SECOND — see DrawScreen's call site
                 // for the full explanation. Adding line.color last guarantees it's the one that
                 // ends up at index 0, not colorB.
-                if line.penType.isDualTone {
+                if line.penType.usesSecondColor {
                     recentColors = RecentColors.add(line.colorB)
                 }
                 recentColors = RecentColors.add(line.color)

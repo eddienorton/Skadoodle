@@ -20,7 +20,11 @@ struct CodableColor: Codable, Equatable {
     var color: Color { Color(red: r, green: g, blue: b, opacity: a) }
 }
 
-// MARK: - DualToneStyle  (just needs Codable — handled in DrawingEngine.swift)
+// MARK: - DualToneStyle no longer exists as a public concept — the former
+// "Dual Tone" sub-styles are now plain flat PenType cases (see PenType's own
+// declaration in DrawingEngine.swift). The .style CodingKey below is decode-
+// only now, kept solely to read pre-flattening .skadoodle files that used the
+// old "dualTone" type + separate style field.
 
 // MARK: - PenType Codable
 
@@ -46,9 +50,26 @@ extension PenType: Codable {
         case .hearts:      try c.encode("hearts",      forKey: .type)
         case .sparkle:     try c.encode("sparkle",     forKey: .type)
         case .splatter:    try c.encode("splatter",    forKey: .type)
-        case .dualTone(let style):
-            try c.encode("dualTone", forKey: .type)
-            try c.encode(style.rawValue, forKey: .style)
+        // Former Dual Tone sub-styles — now plain flat cases, each writes its
+        // own type string directly. .style key is still declared (below, in
+        // CodingKeys) but only ever read now, for decoding pre-flattening
+        // .skadoodle files that used the old "dualTone" + separate style field.
+        case .gradient:    try c.encode("gradient",    forKey: .type)
+        case .split:       try c.encode("split",       forKey: .type)
+        case .reactive:    try c.encode("reactive",    forKey: .type)
+        case .alternating: try c.encode("alternating", forKey: .type)
+        case .braid:       try c.encode("braid",       forKey: .type)
+        case .trim:        try c.encode("trim",        forKey: .type)
+        case .hairy:       try c.encode("hairy",       forKey: .type)
+        case .thorns:      try c.encode("thorns",      forKey: .type)
+        case .bubble:      try c.encode("bubble",      forKey: .type)
+        case .stars:       try c.encode("stars",       forKey: .type)
+        case .tube:        try c.encode("tube",        forKey: .type)
+        case .vine:        try c.encode("vine",        forKey: .type)
+        case .rainbow:     try c.encode("rainbow",     forKey: .type)
+        case .smoke:       try c.encode("smoke",       forKey: .type)
+        case .ladder:      try c.encode("ladder",      forKey: .type)
+        case .chain:       try c.encode("chain",       forKey: .type)
         }
     }
 
@@ -72,9 +93,44 @@ extension PenType: Codable {
         case "chevron":     self = .sparkle  // legacy .skadoodle files with old Chevron strokes decode as Sparkle
         case "sparkle":     self = .sparkle
         case "splatter":    self = .splatter
+        // Former Dual Tone sub-styles — now their own flat type strings.
+        case "gradient":    self = .gradient
+        case "split":       self = .split
+        case "reactive":    self = .reactive
+        case "alternating": self = .alternating
+        case "braid":       self = .braid
+        case "trim":        self = .trim
+        case "hairy":       self = .hairy
+        case "thorns":      self = .thorns
+        case "bubble":      self = .bubble
+        case "stars":       self = .stars
+        case "tube":        self = .tube
+        case "vine":        self = .vine
+        case "rainbow":     self = .rainbow
+        case "smoke":       self = .smoke
+        case "ladder":      self = .ladder
+        case "chain":       self = .chain
+        // Legacy: .skadoodle files saved before the Dual Tone flattening used
+        // type "dualTone" + a separate "style" field (rawValue like "Gradient",
+        // "Split", etc.) — map those old raw strings onto the matching new
+        // flat case so old files still decode correctly, never silently reset
+        // to Pencil.
         case "dualTone":
             let raw = try c.decode(String.self, forKey: .style)
-            self = .dualTone(DualToneStyle(rawValue: raw) ?? .gradient)
+            switch raw {
+            case "Gradient":    self = .gradient
+            case "Split":       self = .split
+            case "Reactive":    self = .reactive
+            case "Alternating": self = .alternating
+            case "Braid":       self = .braid
+            case "Trim":        self = .trim
+            case "Hairy":       self = .hairy
+            case "Thorns":      self = .thorns
+            case "Bubble":      self = .bubble
+            case "Stars":       self = .stars
+            case "Tube":        self = .tube
+            default:            self = .gradient
+            }
         default:           self = .pencil
         }
     }
