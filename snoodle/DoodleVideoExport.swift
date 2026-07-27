@@ -803,6 +803,16 @@ final class DoodleTimelapseExporter: ObservableObject {
                     // Fast incremental stroke delta: render only this partial stroke, composite on top.
                     let layerOpacity   = document.drawingLayers.first(where: { $0.id == layerId })?.opacity   ?? 1.0
                     let layerCreatedAt = document.drawingLayers.first(where: { $0.id == layerId })?.createdAt ?? Date()
+                    // Fixed base for this stroke's whole reveal — captured once, before any chunks are
+                    // drawn. Each chunk's deltaImg re-renders the FULL stroke-so-far (points[0..<end]),
+                    // already correctly opacity'd via `deltaLayer`. Compositing that against a base that
+                    // keeps mutating (the old `runningComposite.draw` below) would re-stack the same
+                    // opacity-blended pixels on top of themselves every chunk, converging toward full
+                    // opacity for any layer with opacity < 1 — exactly the "opacity ignored for drawing
+                    // layers" bug (stamps don't hit this since they're a single one-shot composite).
+                    // Compositing against this fixed snapshot instead means each frame replaces the
+                    // stroke-so-far exactly once, matching the already-correct `needsFull` branch above.
+                    let baseBeforeStroke = runningComposite
                     var cursor = 0
                     while cursor < line.points.count {
                         let end = nextChunkEnd(cursor, line.points.count)
@@ -820,7 +830,7 @@ final class DoodleTimelapseExporter: ObservableObject {
                             bgOpacity: 1.0, bgBlur: 0.0, bgBrightness: 0.0, bgSaturation: 1.0
                         )
                         let composited = UIGraphicsImageRenderer(size: pointSize, format: imgFormat).image { _ in
-                            runningComposite.draw(at: .zero)
+                            baseBeforeStroke.draw(at: .zero)
                             deltaImg.draw(at: .zero)
                         }
                         runningComposite = composited
