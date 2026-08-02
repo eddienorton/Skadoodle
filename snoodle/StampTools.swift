@@ -401,6 +401,12 @@ struct StampToolButton: View {
     var onPlaceMultipleEmojis: (([String]) -> Void)? = nil
     var onDoubleTap: (() -> Void)? = nil
     @State private var showPicker = false
+    /// Purely additive, opt-in hook for DrawScreen's voice command ("open stamps") to open
+    /// this same picker programmatically — defaults to false so the OTHER call site
+    /// (CustomStampViews.swift, DoodleStampCreatorView) needs no changes at all. A toggled
+    /// Bool rather than a one-shot flag, so firing it twice in a row (e.g. close then reopen
+    /// by voice) works even if showPicker was already true/false in between.
+    var voiceOpenTrigger: Bool = false
     @AppStorage("stampPickerMultiSelect_0") private var multiSelectEmoji  = false
     @AppStorage("stampPickerMultiSelect_1") private var multiSelectPhotos = false
     @AppStorage("stampPickerMultiSelect_2") private var multiSelectDoodle = false
@@ -454,6 +460,7 @@ struct StampToolButton: View {
                 }
             }
         }
+        .onChange(of: voiceOpenTrigger) { _, _ in showPicker = true }
         .sheet(isPresented: $showPicker, onDismiss: {
             if pendingSource == 1 { showCamera = true }
             else if pendingSource == 2 { showPhotoPicker = true }
@@ -1232,13 +1239,14 @@ struct ThicknessPanel: View {
     var storageKey: String = "lastLineWidth"
     var onSelect: () -> Void
 
-    var sizes: [CGFloat] {
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            return [1, 2, 4, 8, 14, 22, 36, 60, 90, 130]
-        } else {
-            return [1, 2, 4, 8, 14, 22, 36, 60, 90]
-        }
+    /// Single source of truth for the discrete thickness steps — also used by the "thicker"/
+    /// "thinner" voice commands (DrawScreen.swift) so voice-driven changes always land exactly
+    /// on a preset the palette highlights, instead of an arbitrary value nothing matches.
+    static func presetSizes(isPad: Bool) -> [CGFloat] {
+        isPad ? [1, 2, 4, 8, 14, 22, 36, 60, 90, 130] : [1, 2, 4, 8, 14, 22, 36, 60, 90]
     }
+
+    var sizes: [CGFloat] { Self.presetSizes(isPad: UIDevice.current.userInterfaceIdiom == .pad) }
 
     var body: some View {
         VStack(spacing: 0) {

@@ -1351,6 +1351,43 @@ struct DrawScreen: View {
     @State private var lineWidth: CGFloat = CGFloat(UserDefaults.standard.double(forKey: "lastLineWidth") == 0 ? 4 : UserDefaults.standard.double(forKey: "lastLineWidth"))
     @State private var otherWidth: CGFloat = CGFloat(UserDefaults.standard.double(forKey: "lastEraserWidth") == 0 ? 20 : UserDefaults.standard.double(forKey: "lastEraserWidth"))
     @State private var isEraser: Bool = false
+    // v1 voice commands — experimental, see CLAUDE.md. Exact-word matching only.
+    @StateObject private var voiceCommands = VoiceCommandManager()
+    /// Currently-showing category readout (nil = none showing). Eddie's model: every
+    /// categorized word is either a category title or one of its options — saying either one
+    /// shows the SAME thing, that category's name plus its full option list, differing only in
+    /// whether a specific option is highlighted (bare category word = none; a specific option
+    /// = that one). See handleVoiceCommand's guard clause and voiceStatusStrip below.
+    /// Deliberately no auto-dismiss timer: Eddie's explicit correction — "if i say tools im
+    /// looking for a tool or i want to see all my options," so it needs to stay up for as
+    /// long as he's actually reading it, not vanish on an arbitrary clock. Persists until
+    /// superseded by a new categorized command (replaces it) or an uncategorized command fires
+    /// (clears it, see the guard clause's else branch). An unrecognized utterance no longer
+    /// touches this at all — per Eddie's later correction ("if its not recognized dont do
+    /// anything... just leave the last thing there"), that instead shows a temporary overlay
+    /// (see voiceUnrecognizedFlashText below) on TOP of whatever this is, then goes away on
+    /// its own, restoring this underneath, unchanged.
+    ///
+    /// Defaults to showing Tools (not nil) — Eddie's ask: this whole tap-through menu is
+    /// genuinely useful on its own, independent of the mic ever being turned on ("have that
+    /// menu come up automatically, even if i dont hit the mic button"), so it should just
+    /// always be there to browse/tap through from the moment the screen appears, coexisting
+    /// with the app's regular buttons rather than requiring voice mode first.
+    @State private var voiceMenuDisplay: (category: VoiceCommandManager.VoiceMenuCategory, categoryKey: String, highlightedToken: String?)? = {
+        guard let tools = VoiceCommandManager.voiceMenuCategories["menuTools"] else { return nil }
+        return (category: tools, categoryKey: "menuTools", highlightedToken: nil)
+    }()
+    /// Non-nil while a "heard but not recognized" flash is showing — captures what was heard
+    /// at the moment it fired, since voiceCommands.lastHeardText keeps moving as new sessions
+    /// start. Auto-clears after a few seconds (see the onChange below) — the ONLY timer-based
+    /// auto-dismiss left in this system, deliberately, since Eddie's "no auto-dismiss" ruling
+    /// was specifically about voiceMenuDisplay (an intentional, actively-read menu), not this
+    /// (a passive, transient "that didn't register" notice).
+    @State private var voiceUnrecognizedFlashText: String? = nil
+    /// Stale-timer guard for the flash's dismiss — same pattern as VoiceCommandManager's own
+    /// sessionToken, so an old dismiss timer can't clear a NEWER flash that started after it
+    /// (e.g. two unrecognized utterances a couple seconds apart).
+    @State private var voiceUnrecognizedFlashToken: Int = 0
     @State private var showLayersPanel: Bool = false
     @State private var userSelectedLayerId: UUID? = nil
     /// True only when the user has explicitly tapped a drawing layer chip in the panel.
@@ -2515,6 +2552,815 @@ struct DrawScreen: View {
         redoStack = []
     }
 
+    /// v1 voice command dispatch — experimental, see CLAUDE.md. Deliberately mirrors each
+    /// existing button's own logic rather than refactoring those buttons to share code,
+    /// per "never touch working code unless directly related" — this is additive only.
+    func handleVoiceCommand(_ token: String) {
+        // Reaching this function at all means something just matched for real — that should
+        // always win over a still-showing "Unrecognized" flash from a moment ago, immediately,
+        // not after its own timer runs out. The stale dismiss timer (if one's still pending)
+        // finding this already nil when it fires is harmless.
+        voiceUnrecognizedFlashText = nil
+
+        // Tree navigation — "up" steps the currently-displayed category up to its parent
+        // (e.g. say "styles" then "up" -> back to Tools, with Styles highlighted so you can
+        // see where you came from). Not a category word itself and not a real executed
+        // command, so it's handled before the categorized-token guard below rather than
+        // falling into either branch of it.
+        if token == "up" {
+            if let current = voiceMenuDisplay,
+               let parentKey = VoiceCommandManager.categoryParent[current.categoryKey],
+               let parentCategory = VoiceCommandManager.voiceMenuCategories[parentKey] {
+                voiceMenuDisplay = (category: parentCategory, categoryKey: parentKey, highlightedToken: current.categoryKey)
+            } else if let toolsCategory = VoiceCommandManager.voiceMenuCategories["menuTools"] {
+                // Nothing displayed, or already at the root (Tools has no parent) — default
+                // to showing Tools, same as turning voice mode on.
+                voiceMenuDisplay = (category: toolsCategory, categoryKey: "menuTools", highlightedToken: nil)
+            }
+            return
+        }
+
+        // Every categorized word — a bare category word ("styles") OR one of its options
+        // ("marker") — shows the SAME readout: that category's name plus its full option
+        // list, with the specific option highlighted only if one was actually said (not just
+        // the category itself). A bare category word stops here, no action to perform; an
+        // option word falls through to the switch below to actually execute.
+        if let categoryKey = VoiceCommandManager.tokenToCategoryKey[token],
+           let category = VoiceCommandManager.voiceMenuCategories[categoryKey] {
+            voiceMenuDisplay = (category: category, categoryKey: categoryKey, highlightedToken: token == categoryKey ? nil : token)
+            if token == categoryKey { return }
+        } else {
+            voiceMenuDisplay = nil
+        }
+
+        switch token {
+        case "undo":
+            guard !undoStack.isEmpty else { return }
+            let cur = CanvasSnapshot(drawingLayers: drawingLayers, stamps: placedStamps, layerOrder: layerOrder, backgroundImage: canvasBackgroundImage, backgroundOffset: backgroundOffset, bgOpacity: bgOpacity, bgBlur: bgBlur, bgBrightness: bgBrightness, bgSaturation: bgSaturation)
+            redoStack.append(cur)
+            let last = undoStack.removeLast()
+            drawingLayers = last.drawingLayers
+            placedStamps = last.stamps
+            layerOrder = last.layerOrder
+            canvasBackgroundImage = last.backgroundImage
+            backgroundOffset = last.backgroundOffset
+            bgOpacity = last.bgOpacity
+            bgBlur = last.bgBlur
+            bgBrightness = last.bgBrightness
+            bgSaturation = last.bgSaturation
+            if let sid = selectedStampId, !placedStamps.contains(where: { $0.id == sid }) {
+                selectedStampId = nil; showStampMagicMenu = false
+            }
+            ensureLayerSelection()
+
+        case "red": setVoiceColor(.red)
+        case "blue": setVoiceColor(.blue)
+        case "green": setVoiceColor(.green)
+        case "black": setVoiceColor(.black)
+        case "yellow": setVoiceColor(.yellow)
+        // Rest of the real palette (paletteColors, DrawingEngine.swift) — referenced by index
+        // rather than re-declaring color values, so voice always matches whatever the actual
+        // pickers show even if the palette is edited later. Indices per that array's own
+        // ordering: 1=white, 3=orange, 7=purple, 8=light blue, 9=brown, 10=flesh, 11=gray,
+        // 12=pink, 13=violet, 14=teal, 15=dark teal, 16=forest green, 17=lime, 18=navy,
+        // 19=maroon, 20=gold, 21=dark gold, 22=dark gray, 23=light gray.
+        case "white": setVoiceColor(paletteColors[1])
+        case "orange": setVoiceColor(paletteColors[3])
+        case "purple": setVoiceColor(paletteColors[7])
+        case "lightBlue": setVoiceColor(paletteColors[8])
+        case "brown": setVoiceColor(paletteColors[9])
+        case "flesh": setVoiceColor(paletteColors[10])
+        case "gray": setVoiceColor(paletteColors[11])
+        case "pink": setVoiceColor(paletteColors[12])
+        case "violet": setVoiceColor(paletteColors[13])
+        case "teal": setVoiceColor(paletteColors[14])
+        case "darkTeal": setVoiceColor(paletteColors[15])
+        case "forestGreen": setVoiceColor(paletteColors[16])
+        case "lime": setVoiceColor(paletteColors[17])
+        case "navy": setVoiceColor(paletteColors[18])
+        case "maroon": setVoiceColor(paletteColors[19])
+        case "gold": setVoiceColor(paletteColors[20])
+        case "darkGold": setVoiceColor(paletteColors[21])
+        case "darkGray": setVoiceColor(paletteColors[22])
+        case "lightGray": setVoiceColor(paletteColors[23])
+
+        case "thicker": stepLineWidth(thicker: true)
+        case "thinner": stepLineWidth(thicker: false)
+
+        case "eraserOn": isEraser = true
+        case "eraserOff": isEraser = false
+
+        // Mirrors the real toolbar "Clear" button 1:1 (its own Button action closure, further
+        // down this file) — including its own conditional behavior: if only ONE of
+        // {background, drawings, stamps} exists, clear that one thing directly, same as the
+        // real button does with no confirmation needed for a single, obvious target. If 2+
+        // exist, this doesn't guess which ones — it opens the SAME real confirmation dialog
+        // (showClearSheet) the button opens, requiring an actual tap to confirm, same
+        // destructive-action safety net as the manual button already has. No-op if the canvas
+        // is already empty, matching the real button's `.disabled` state.
+        case "clear":
+            guard !(allLinesEmpty && placedStamps.isEmpty && canvasBackgroundImage == nil) else { return }
+            let thingCount = (allLinesEmpty ? 0 : 1) + (placedStamps.isEmpty ? 0 : 1) + (canvasBackgroundImage != nil ? 1 : 0)
+            if thingCount == 1 {
+                pushUndoSnapshot()
+                if canvasBackgroundImage != nil {
+                    canvasBackgroundImage = nil; backgroundOffset = .zero; backgroundZoom = 1.0
+                } else if !allLinesEmpty {
+                    let stampEntries = layerOrder.filter { if case .stamp = $0 { return true } else { return false } }
+                    drawingLayers = []
+                    layerOrder = stampEntries
+                    hiddenLayerIds = hiddenLayerIds.intersection(Set(placedStamps.map { $0.id }))
+                    userSelectedLayerId = nil
+                    lastStrokeWasEraser = false
+                    chapterBreaks = []
+                    targetContentDurationSeconds = 20
+                } else if !placedStamps.isEmpty {
+                    placedStamps = []
+                    drawingLayers = []
+                    layerOrder = []
+                    stampUndoStack = []; stampRedoStack = []
+                    hiddenLayerIds = []
+                    selectedStampId = nil; showStampMagicMenu = false
+                    userSelectedLayerId = nil
+                    lastStrokeWasEraser = false
+                    chapterBreaks = []
+                    targetContentDurationSeconds = 20
+                }
+            } else {
+                showClearSheet = true
+            }
+
+        case "pencil": setVoicePenType(.pencil)
+        case "ink": setVoicePenType(.ink)
+        case "marker": setVoicePenType(.marker)
+        case "neon": setVoicePenType(.neon)
+        case "hairy": setVoicePenType(.hairy)
+        case "vine": setVoicePenType(.vine)
+        case "brush": setVoicePenType(.brush)
+        case "chalk": setVoicePenType(.chalk)
+        case "calligraphy": setVoicePenType(.calligraphy)
+        case "gradient": setVoicePenType(.gradient)
+        case "alternating": setVoicePenType(.alternating)
+        case "reactive": setVoicePenType(.reactive)
+        case "rainbow": setVoicePenType(.rainbow)
+        case "watercolor": setVoicePenType(.watercolor)
+        case "spray": setVoicePenType(.spray)
+        case "airbrush": setVoicePenType(.airbrush)
+        case "smoke": setVoicePenType(.smoke)
+        case "split": setVoicePenType(.split)
+        case "trim": setVoicePenType(.trim)
+        case "tube": setVoicePenType(.tube)
+        case "braid": setVoicePenType(.braid)
+        case "thorns": setVoicePenType(.thorns)
+        case "ladder": setVoicePenType(.ladder)
+        case "chain": setVoicePenType(.chain)
+        case "splatter": setVoicePenType(.splatter)
+        case "confetti": setVoicePenType(.confetti)
+        case "hearts": setVoicePenType(.hearts)
+        case "sparkle": setVoicePenType(.sparkle)
+        case "dotted": setVoicePenType(.dotted)
+        case "dashed": setVoicePenType(.dashed)
+        case "bubble": setVoicePenType(.bubble)
+        case "stars": setVoicePenType(.stars)
+
+        case "newLayer":
+            pushUndoSnapshot()
+            let newLayer = DrawingLayer()
+            drawingLayers.append(newLayer)
+            if let stampId = selectedStampId,
+               let stampIdx = layerOrder.firstIndex(where: { $0.id == stampId }) {
+                layerOrder.insert(.drawing(newLayer.id), at: stampIdx + 1)
+            } else if let selectedId = userSelectedLayerId,
+               let selIdx = layerOrder.firstIndex(where: { $0.id == selectedId }) {
+                layerOrder.insert(.drawing(newLayer.id), at: selIdx + 1)
+            } else {
+                layerOrder.append(.drawing(newLayer.id))
+            }
+            userSelectedLayerId = newLayer.id
+            explicitLayerSelection = true
+            pendingInsertAboveStampId = nil
+            selectedStampId = nil
+            showStampMagicMenu = false
+
+        case "topLayer": createAndSwitchLayer(atTop: true)
+        case "bottomLayer": createAndSwitchLayer(atTop: false)
+
+        // Step/jump reorder for whichever entry is actually SELECTED — a stamp if one is
+        // (selectedStampId), else the drawing layer (userSelectedLayerId). moveStampLayer
+        // itself is already fully generic (just looks up a plain UUID's position in
+        // layerOrder, a mix of .drawing/.stamp entries — see LayerEntry.id), so no change
+        // needed there.
+        //
+        // Real bug, found via Eddie's exact repro: these previously read ONLY
+        // userSelectedLayerId, never selectedStampId — but activateStamp(id:) (called when a
+        // stamp is tapped/selected) REPURPOSES userSelectedLayerId to point at whichever
+        // drawing layer sits directly ABOVE that stamp (for "where does the next stroke go"),
+        // or leaves it stale/unchanged if there's no drawing layer directly above (e.g. the
+        // stamp is frontmost). So with a stamp selected, "move up" was silently moving some
+        // OTHER, unrelated drawing layer instead of the stamp — Eddie's case: stamp in
+        // position 3 (frontmost) selected, "move up" moved the DRAWING layer in position 2
+        // instead, because userSelectedLayerId was stale-pointing there. Looked like a
+        // direction bug (previously "fixed" by inverting forward, which was wrong — see the
+        // reverted entry above), but was actually a wrong-TARGET bug the whole time; the
+        // forward=true="up" mapping was correct.
+        //
+        // forward=true means "toward the front/top" (layerOrder's high-index end — confirmed
+        // from the actual canvas ZStack: `ForEach(layerOrder) { layerEntryView(entry) }` draws
+        // LATER array entries on top, and the panel shows layerOrder.reversed(), so index
+        // count-1 is both frontmost on canvas AND topmost in the panel list).
+        case "moveLayerFront":
+            if let id = selectedStampId ?? userSelectedLayerId { moveStampLayer(id: id, forward: true, toExtreme: true) }
+        case "moveLayerBack":
+            if let id = selectedStampId ?? userSelectedLayerId { moveStampLayer(id: id, forward: false, toExtreme: true) }
+        case "moveLayerUp":
+            if let id = selectedStampId ?? userSelectedLayerId { moveStampLayer(id: id, forward: true, toExtreme: false) }
+        case "moveLayerDown":
+            if let id = selectedStampId ?? userSelectedLayerId { moveStampLayer(id: id, forward: false, toExtreme: false) }
+        case "openLayers":
+            withAnimation(.easeInOut(duration: 0.25)) { showLayersPanel = true }
+        case "closeLayers":
+            withAnimation(.easeInOut(duration: 0.2)) { showLayersPanel = false }
+
+        // Pure selection — mirrors tapping a chip in the real panel (layerChipView's own
+        // onTapGesture), doesn't move or change anything, just retargets what's current.
+        // Already correctly checked selectedStampId first (the pattern the Move cases above
+        // were missing) — untouched.
+        case "selectUp": selectAdjacentLayer(forward: true, toExtreme: false)
+        case "selectDown": selectAdjacentLayer(forward: false, toExtreme: false)
+        case "selectTop": selectAdjacentLayer(forward: true, toExtreme: true)
+        case "selectBottom": selectAdjacentLayer(forward: false, toExtreme: true)
+
+        // Rest of the real per-layer-chip actions — now also checking selectedStampId first,
+        // same fix as the Move cases above, since every one of these had the identical
+        // wrong-target risk whenever a stamp (not a drawing layer) was actually selected.
+        case "deleteLayer":
+            if let id = selectedStampId { deleteLayerEntry(.stamp(id)) }
+            else if let id = userSelectedLayerId { deleteLayerEntry(.drawing(id)) }
+        case "hideLayer":
+            // Mirrors the real "···" menu's Hide Layer exactly, including the part voice was
+            // missing: reassign selection to the topmost still-visible drawing layer after
+            // hiding — voice always hides whatever's currently selected (unlike the real menu,
+            // which can hide any chip regardless of selection), so this reassignment always
+            // applies here, not just conditionally. Otherwise the selection is left pointing at
+            // something now invisible, which is exactly what looked broken/confusing when
+            // testing this live.
+            if let id = selectedStampId ?? userSelectedLayerId {
+                hiddenLayerIds.insert(id)
+                reassignSelectionIfHidden()
+            }
+        case "showLayer":
+            if let id = selectedStampId ?? userSelectedLayerId { hiddenLayerIds.remove(id) }
+        case "duplicateLayer":
+            // duplicateDrawingLayer/duplicateStamp are genuinely different underlying
+            // functions (not one generic call like deleteLayerEntry/moveStampLayer), so this
+            // branches instead of picking one id source.
+            if let id = selectedStampId { duplicateStamp(id: id) }
+            else if let id = userSelectedLayerId { duplicateDrawingLayer(layerId: id) }
+        case "extractLayer":
+            // Deliberately drawing-layer-only — "extract as stamp" doesn't mean anything for
+            // an entry that's already a stamp. Explicitly requires selectedStampId == nil
+            // (rather than just falling back like the others) so a stale userSelectedLayerId
+            // can't silently extract the WRONG drawing layer while a stamp is actually selected
+            // — same stale-id trap the Move cases had, guarded against here instead of reused.
+            if selectedStampId == nil, let id = userSelectedLayerId {
+                extractDrawingLayerAsStamp(layerId: id)
+            }
+        case "layerOpaque": stepSelectedLayerOpacity(increase: true)
+        case "layerTransparent": stepSelectedLayerOpacity(increase: false)
+
+        // Bulk visibility — span every layerOrder entry (drawing layers AND stamps), same as
+        // hiddenLayerIds itself already applies to both.
+        case "showAll":
+            hiddenLayerIds.subtract(layerOrder.map { $0.id })
+        case "hideAll":
+            hiddenLayerIds.formUnion(layerOrder.map { $0.id })
+            reassignSelectionIfHidden()
+        case "hideOthers":
+            // The currently selected entry is explicitly excluded, so it can never end up
+            // hidden by this — no reassignment call needed here, unlike hideAll/hideLayer.
+            let keepId = selectedStampId ?? userSelectedLayerId
+            hiddenLayerIds.formUnion(layerOrder.map { $0.id }.filter { $0 != keepId })
+        case "showOthers":
+            let keepId = selectedStampId ?? userSelectedLayerId
+            hiddenLayerIds.subtract(layerOrder.map { $0.id }.filter { $0 != keepId })
+
+        // Opens the REAL stamp picker sheet (StampToolButton's own showPicker) via its
+        // voiceOpenTrigger hook — corrected per Eddie's catch: this used to just flip
+        // isStampMode (draw/stamp interaction mode), which isn't "open the palette" at all.
+        case "openStamps":
+            voiceOpenStampsTrigger.toggle()
+
+        // Stamps — all act on selectedStampId (whichever stamp is currently tapped/selected
+        // on canvas). No-ops (guard returns) if nothing's selected, same as the real
+        // StampMagicMenu buttons only appearing once a stamp is selected in the first place.
+        case "flip": flipSelectedStamp()
+        case "rotate": rotateSelectedStamp()
+        case "bigger": resizeSelectedStamp(bigger: true)
+        case "smaller": resizeSelectedStamp(bigger: false)
+        case "forward":
+            if let id = selectedStampId { moveStampLayer(id: id, forward: true, toExtreme: false) }
+        case "backward":
+            if let id = selectedStampId { moveStampLayer(id: id, forward: false, toExtreme: false) }
+        case "front":
+            if let id = selectedStampId { moveStampLayer(id: id, forward: true, toExtreme: true) }
+        case "back":
+            if let id = selectedStampId { moveStampLayer(id: id, forward: false, toExtreme: true) }
+        case "delete": deleteSelectedStamp()
+        case "duplicate": duplicateSelectedStamp()
+
+        // Background — stepped nudges mirroring BackgroundEditorView's real sliders, same
+        // pattern as stepLineWidth (thicker/thinner). "removeBackground" mirrors the real
+        // "Clear Background" action; "cameraRoll" opens the real background photo picker.
+        case "opaque": stepBgOpacity(increase: true)
+        case "transparent": stepBgOpacity(increase: false)
+        case "blurrier": stepBgBlur(increase: true)
+        case "clearer": stepBgBlur(increase: false)
+        case "brighter": stepBgBrightness(increase: true)
+        case "darker": stepBgBrightness(increase: false)
+        case "vivid": stepBgSaturation(increase: true)
+        case "dull": stepBgSaturation(increase: false)
+        case "removeBackground":
+            guard canvasBackgroundImage != nil else { return }
+            pushUndoSnapshot()
+            canvasBackgroundImage = nil
+            backgroundOffset = .zero
+            backgroundZoom = 1.0
+        case "cameraRoll": showCanvasImagePicker = true
+
+        default: break
+        }
+    }
+
+    /// Shared by "top layer" / "bottom layer" voice commands — two fixed, predictable anchors
+    /// (as opposed to "new layer"'s existing behavior of inserting just above whatever's
+    /// currently selected) so depth can be jumped without ever needing the layers panel open.
+    /// atTop: true = very top of the whole stack. false = very bottom, directly above the
+    /// background.
+    ///
+    /// If a stroke is actively in progress, splits it live — same technique as
+    /// setVoiceColor(_:): finalize everything drawn so far onto the CURRENT layer, then
+    /// seamlessly continue the same physical touch as a new line on the NEW layer. Order
+    /// matters: the split must happen (and read activeLayerLinesBinding) BEFORE
+    /// userSelectedLayerId changes, since that binding always targets whichever layer is
+    /// currently active.
+    private func createAndSwitchLayer(atTop: Bool) {
+        var continuingLine: DrawingLine? = nil
+        if var splitLine = currentLine, splitLine.points.count > 1 {
+            splitLine.timestamp = Date()
+            activeLayerLinesBinding.wrappedValue.append(splitLine)
+            if let last = splitLine.points.last {
+                continuingLine = DrawingLine(
+                    points: [last],
+                    widths: [splitLine.widths.last ?? lineWidth],
+                    color: splitLine.color,
+                    lineWidth: lineWidth,
+                    isEraser: splitLine.isEraser,
+                    penType: splitLine.penType,
+                    colorB: splitLine.colorB
+                )
+            }
+        } else {
+            // Not mid-stroke — this is a standalone action, so it needs its own undo step
+            // (matches the existing "new layer" button/command's behavior). When splitting
+            // mid-stroke instead, deliberately skip this: the whole physical gesture already
+            // got one undo step from onBeforeDraw at stroke-start, and a live color/layer
+            // change partway through shouldn't fragment that into extra undo steps.
+            pushUndoSnapshot()
+        }
+
+        let newLayer = DrawingLayer()
+        drawingLayers.append(newLayer)
+        if atTop {
+            layerOrder.append(.drawing(newLayer.id))
+        } else {
+            layerOrder.insert(.drawing(newLayer.id), at: 0)
+        }
+        userSelectedLayerId = newLayer.id
+        explicitLayerSelection = true
+        pendingInsertAboveStampId = nil
+        selectedStampId = nil
+        showStampMagicMenu = false
+
+        if let continuingLine {
+            currentLine = continuingLine
+        }
+    }
+
+    /// "thicker"/"thinner" voice commands. Reported by Eddie: saying these worked, but felt
+    /// inconsistent and left the thickness palette showing nothing selected afterward. Root
+    /// cause: the original implementation just added/subtracted a flat 4pt from lineWidth,
+    /// which almost never lands exactly on one of ThicknessPanel's actual preset steps (that
+    /// palette highlights via exact equality) — and a flat 4pt is a barely-visible ~3% change
+    /// at the heavy end (near 130) versus a 100% change at the thin end (near 4), which is
+    /// exactly the "doesn't seem to change much" Eddie felt at max thickness. Fixed by
+    /// stepping to the actual next/previous preset in ThicknessPanel.presetSizes (single
+    /// source of truth, shared with the palette itself) — always lands exactly on a value the
+    /// palette highlights, and persists to UserDefaults the same way manually tapping a preset
+    /// does, so it survives an app relaunch consistently either way.
+    private func stepLineWidth(thicker: Bool) {
+        let presets = ThicknessPanel.presetSizes(isPad: UIDevice.current.userInterfaceIdiom == .pad)
+        if thicker {
+            lineWidth = presets.first(where: { $0 > lineWidth }) ?? presets.last ?? lineWidth
+        } else {
+            lineWidth = presets.last(where: { $0 < lineWidth }) ?? presets.first ?? lineWidth
+        }
+        UserDefaults.standard.set(Double(lineWidth), forKey: isEraser ? "lastEraserWidth" : "lastLineWidth")
+    }
+
+    // MARK: - Voice: Stamps
+    // Each mirrors a real StampMagicMenu button's own logic (see stampMagicMenuView's
+    // onTransform/onDelete/onDupe/onResizeBy closures) 1:1, but reads the target stamp from
+    // selectedStampId directly instead of a captured `id` — voice has no gesture of its own
+    // to have already selected a stamp through, it just acts on whatever's currently selected.
+    // No-op (nothing happens) if no stamp is selected, same as those buttons only existing
+    // once one is.
+
+    /// Horizontal flip only, for now — the real menu has separate flipH/flipV buttons, voice
+    /// only exposes one "Flip" word. Matches onTransform's .flipH case exactly.
+    private func flipSelectedStamp() {
+        guard let id = selectedStampId, let idx = placedStamps.firstIndex(where: { $0.id == id }) else { return }
+        pushUndoSnapshot()
+        placedStamps[idx].flipX.toggle()
+    }
+
+    /// Matches onTransform's .rotate90 case exactly — a fixed 90° step per call.
+    private func rotateSelectedStamp() {
+        guard let id = selectedStampId, let idx = placedStamps.firstIndex(where: { $0.id == id }) else { return }
+        pushUndoSnapshot()
+        placedStamps[idx].rotation = (placedStamps[idx].rotation + 90).truncatingRemainder(dividingBy: 360)
+    }
+
+    /// Matches onResizeBy's own size/width/height-ratio logic, but a fixed ±20% step instead
+    /// of a drag delta — no undo push, same as onResizeBy's own continuous-drag behavior
+    /// (only onStampPanBegan pushes undo, once, at the start of a whole drag gesture).
+    private func resizeSelectedStamp(bigger: Bool) {
+        guard let id = selectedStampId, let idx = placedStamps.firstIndex(where: { $0.id == id }) else { return }
+        let oldSize = max(placedStamps[idx].size, 1)
+        let newSize = max(20, oldSize * (bigger ? 1.2 : 0.8))
+        let ratio = newSize / oldSize
+        placedStamps[idx].size = newSize
+        if placedStamps[idx].stampWidth  > 0 { placedStamps[idx].stampWidth  *= ratio }
+        if placedStamps[idx].stampHeight > 0 { placedStamps[idx].stampHeight *= ratio }
+    }
+
+    /// Matches onDelete exactly.
+    private func deleteSelectedStamp() {
+        guard let id = selectedStampId else { return }
+        pushUndoSnapshot()
+        placedStamps.removeAll { $0.id == id }
+        removeStampFromLayerOrder(id)
+        showStampMagicMenu = false
+        selectedStampId = nil
+    }
+
+    /// Matches onDupe exactly, field-for-field.
+    private func duplicateSelectedStamp() {
+        guard let id = selectedStampId, let idx = placedStamps.firstIndex(where: { $0.id == id }) else { return }
+        pushUndoSnapshot()
+        let src = placedStamps[idx]
+        let dupePosX: CGFloat = min(src.position.x + src.size * 0.6, canvasSize.width  - src.size / 2)
+        let dupePosY: CGFloat = min(src.position.y + src.size * 0.6, canvasSize.height - src.size / 2)
+        var dupe = PlacedStamp(emoji: src.emoji, position: CGPoint(x: dupePosX, y: dupePosY), size: src.size,
+                              rotation: src.rotation, opacity: src.opacity,
+                              flipX: src.flipX, flipY: src.flipY, flipStep: src.flipStep,
+                              customImageId: src.customImageId,
+                              stampText: src.stampText, fontName: src.fontName,
+                              textColor: src.textColor, textBgColor: src.textBgColor,
+                              stampWidth: src.stampWidth, stampHeight: src.stampHeight)
+        dupe.inlineImage = src.inlineImage
+        dupe.fontStyle = src.fontStyle
+        dupe.textAlignment = src.textAlignment
+        dupe.shadowEnabled = src.shadowEnabled
+        dupe.shadowColor = src.shadowColor
+        dupe.shadowBlur = src.shadowBlur
+        dupe.shadowOffsetX = src.shadowOffsetX
+        dupe.shadowOffsetY = src.shadowOffsetY
+        dupe.snugWidthRatio = src.snugWidthRatio
+        dupe.snugHeightRatio = src.snugHeightRatio
+        appendStampToLayer(dupe)
+        selectedStampId = dupe.id
+        showStampMagicMenu = true
+    }
+
+    // MARK: - Voice: Layers
+    // Selection, opacity, and the rest of the real per-layer-chip actions. Reorder
+    // (moveLayerFront/Back/Up/Down, in the switch above) already reuses moveStampLayer as-is;
+    // deleteLayer/hideLayer/showLayer/duplicateLayer/extractLayer (also in the switch) each
+    // call an existing function directly, no new helper needed for those.
+
+    /// Mirrors layerChipView's own onTapGesture exactly (stamp branch calls activateStamp,
+    /// drawing branch sets userSelectedLayerId directly) — just retargets which entry is
+    /// current, doesn't touch layerOrder at all. Steps through the FULL unified stack (drawing
+    /// layers and stamps together), same as the real chip list itself is one unified List.
+    private func selectAdjacentLayer(forward: Bool, toExtreme: Bool) {
+        guard !layerOrder.isEmpty else { return }
+        let currentId = selectedStampId ?? userSelectedLayerId
+        let currentIdx = currentId.flatMap { id in layerOrder.firstIndex(where: { $0.id == id }) }
+        let targetIdx: Int
+        if toExtreme {
+            targetIdx = forward ? layerOrder.count - 1 : 0
+        } else if let currentIdx {
+            targetIdx = forward ? min(currentIdx + 1, layerOrder.count - 1)
+                                 : max(currentIdx - 1, 0)
+        } else {
+            targetIdx = forward ? layerOrder.count - 1 : 0
+        }
+        switch layerOrder[targetIdx] {
+        case .stamp(let id):
+            activateStamp(id: id)
+        case .drawing(let id):
+            userSelectedLayerId = id
+            explicitLayerSelection = true
+            selectedStampId = nil
+            showStampMagicMenu = false
+        }
+    }
+
+    /// Steps the SELECTED drawing layer's own opacity directly, same "step, don't open a
+    /// manual sheet" choice already made for Background — bypasses the real Opacity sheet
+    /// (LayerOpacitySheet) entirely. No undo push, same many-small-taps reasoning as
+    /// resizeSelectedStamp/stepBg*.
+    private func stepSelectedLayerOpacity(increase: Bool) {
+        let delta = increase ? 0.15 : -0.15
+        // Stamp first (same selectedStampId ?? userSelectedLayerId precedence as everything
+        // else in this Layers block) — placedStamps has its own opacity field too, same as
+        // the real LayerOpacitySheet already treats both generically via a shared targetId.
+        if let id = selectedStampId, let idx = placedStamps.firstIndex(where: { $0.id == id }) {
+            placedStamps[idx].opacity = min(1.0, max(0.0, placedStamps[idx].opacity + delta))
+            return
+        }
+        guard let id = userSelectedLayerId,
+              let idx = drawingLayers.firstIndex(where: { $0.id == id }) else { return }
+        drawingLayers[idx].opacity = min(1.0, max(0.0, drawingLayers[idx].opacity + delta))
+    }
+
+    /// Shared fallback for whenever a hide operation might have just hidden whatever's
+    /// currently selected — covers BOTH real fallback behaviors the manual "···" menu already
+    /// has, depending on entry type: a hidden STAMP just gets deselected (matches the real
+    /// menu's own "Deselect hidden stamp — close magic menu"); a hidden DRAWING layer gets
+    /// reassigned to the topmost still-visible drawing layer instead (matches the real menu's
+    /// own equivalent fallback). Used by hideLayer, hideAll — NOT hideOthers, which excludes
+    /// the current selection from being hidden in the first place, so it never applies there.
+    private func reassignSelectionIfHidden() {
+        if let id = selectedStampId, hiddenLayerIds.contains(id) {
+            selectedStampId = nil
+            showStampMagicMenu = false
+        }
+        if let id = userSelectedLayerId, hiddenLayerIds.contains(id) {
+            userSelectedLayerId = layerOrder.reversed().compactMap {
+                if case .drawing(let lid) = $0, !hiddenLayerIds.contains(lid) { return lid }
+                return nil
+            }.first
+        }
+    }
+
+    // MARK: - Voice: Background
+    // Stepped nudges mirroring BackgroundEditorView's real sliders (bgOpacity 0.05...1,
+    // bgBlur 0...20, bgBrightness -0.5...0.5, bgSaturation 0...1) — same "step, don't drag"
+    // pattern as stepLineWidth. No undo push, same reasoning as resizeSelectedStamp: these are
+    // many-small-taps adjustments, not one-shot decisions (matches thicker/thinner, which also
+    // don't push undo).
+
+    private func stepBgOpacity(increase: Bool) {
+        bgOpacity = min(1.0, max(0.05, bgOpacity + (increase ? 0.15 : -0.15)))
+    }
+    private func stepBgBlur(increase: Bool) {
+        bgBlur = min(20.0, max(0.0, bgBlur + (increase ? 3.0 : -3.0)))
+    }
+    private func stepBgBrightness(increase: Bool) {
+        bgBrightness = min(0.5, max(-0.5, bgBrightness + (increase ? 0.1 : -0.1)))
+    }
+    private func stepBgSaturation(increase: Bool) {
+        bgSaturation = min(1.0, max(0.0, bgSaturation + (increase ? 0.15 : -0.15)))
+    }
+
+    /// Mirrors the existing custom-color-picker callback's own logic (see the
+    /// `.colorPickerSheet` call site above) — promote to front of recentColors, select it,
+    /// and drop out of eraser mode the same way manually picking a color already does.
+    ///
+    /// If a stroke is actively in progress when this fires, split it right here: finalize
+    /// everything drawn so far as its own committed line (in the OLD color), then seamlessly
+    /// continue the same physical touch/pencil-down as a brand new line in the NEW color —
+    /// same finger-down, same gesture, no interruption. This is the actual point of voice
+    /// color commands (change color live, mid-stroke, hands-free) — an earlier version of
+    /// this fix only patched the picker's after-the-fact display and never did this.
+    private func setVoiceColor(_ color: Color) {
+        if var splitLine = currentLine, splitLine.points.count > 1 {
+            splitLine.timestamp = Date()
+            activeLayerLinesBinding.wrappedValue.append(splitLine)
+            // Deliberately NOT going through the onStrokeCommitted resync path for this
+            // split-off old segment — that would reorder recentColors/selectedColorIndex
+            // back to splitLine's (old) color, undoing the very change this function exists
+            // to make. The normal resync still runs later, when the new (correctly-colored)
+            // continuation segment itself eventually commits on pen-lift.
+            if let last = splitLine.points.last {
+                currentLine = DrawingLine(
+                    points: [last],
+                    widths: [splitLine.widths.last ?? lineWidth],
+                    color: color,
+                    lineWidth: lineWidth,
+                    isEraser: false,
+                    penType: splitLine.penType,
+                    colorB: splitLine.colorB
+                )
+            }
+        }
+        recentColors = RecentColors.add(color)
+        selectedColorIndex = 0
+        if isEraser { swap(&lineWidth, &otherWidth) }
+        isEraser = false
+    }
+
+    /// Same live-split technique as setVoiceColor(_:) above, for the same reason: penType is
+    /// a DrawingLine field locked in at stroke-start, so without splitting, a voice pen-style
+    /// change wouldn't visibly apply until the *next* stroke. Persists to UserDefaults the
+    /// same way the manual Pen Studio picker does (PenStudioSheet, DrawScreen.swift ~line
+    /// 821: `pen.displayName.lowercased()`), so it survives a relaunch consistently either way.
+    private func setVoicePenType(_ type: PenType) {
+        if var splitLine = currentLine, splitLine.points.count > 1 {
+            splitLine.timestamp = Date()
+            activeLayerLinesBinding.wrappedValue.append(splitLine)
+            if let last = splitLine.points.last {
+                currentLine = DrawingLine(
+                    points: [last],
+                    widths: [splitLine.widths.last ?? lineWidth],
+                    color: splitLine.color,
+                    lineWidth: lineWidth,
+                    isEraser: false,
+                    penType: type,
+                    colorB: splitLine.colorB
+                )
+            }
+        }
+        currentPenType = type
+        UserDefaults.standard.set(type.displayName.lowercased(), forKey: "lastPenTypeName")
+        if isEraser { swap(&lineWidth, &otherWidth) }
+        isEraser = false
+    }
+
+    /// Replaces the old tiny "listening…" text that lived directly above the mic button —
+    /// Eddie reported it wasn't visible/legible enough, and separately, it turned out to be
+    /// silently clipped once the toolbar row became a horizontal ScrollView (negative-offset
+    /// overlay content poking above a ScrollView's own bounds gets clipped by the ScrollView).
+    /// This strip lives between the canvas and the toolbar instead — outside any ScrollView,
+    /// so nothing can clip it — and shows three things, most specific first: an open voice
+    /// menu (category name + its items), a permission-denied message, or normal
+    /// listening/confirmation feedback (last matched command, falling back to live partial
+    /// transcription before anything's matched yet this session).
+    @ViewBuilder
+    var voiceStatusStrip: some View {
+        // Fixed point sizes read as noticeably tiny on iPad's larger screen/viewing distance —
+        // same reason ThicknessPanel already scales its own preset list by device. Bumped up
+        // for iPad specifically rather than a single in-between size for both, so iPhone
+        // (which was already legible) doesn't get a size it doesn't need.
+        let isIPad = UIDevice.current.userInterfaceIdiom == .pad
+        let iconSize: CGFloat = isIPad ? 20 : 13
+        let textSize: CGFloat = isIPad ? 18 : 13
+        let secondarySize: CGFloat = isIPad ? 16 : 13
+        let vPad: CGFloat = isIPad ? 14 : 8
+
+        if let flashText = voiceUnrecognizedFlashText {
+            // Highest priority, but deliberately temporary (see voiceUnrecognizedFlashText's
+            // doc comment) — shows what was heard plus "Unrecognized" for a few seconds, then
+            // clears itself automatically, revealing whatever's underneath (voiceMenuDisplay
+            // or plain listening) untouched, exactly as it was before this fired.
+            let heardDisplay = flashText.isEmpty ? "…"
+                : (flashText.count > 40 ? String(flashText.prefix(40)) + "…" : flashText)
+            VStack(alignment: .leading, spacing: isIPad ? 4 : 2) {
+                Text(heardDisplay)
+                    .font(.system(size: textSize, weight: .medium))
+                Text("Unrecognized")
+                    .font(.system(size: secondarySize, weight: .semibold))
+                    .foregroundColor(.orange)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, vPad)
+            .background(Color.orange.opacity(0.15))
+        } else if let display = voiceMenuDisplay {
+            // Eddie's ask: tapping an option should execute it, same as saying it — good for
+            // discovery (see what a word does before you trust yourself to say it) and a
+            // fallback when the mic mishears something. Each item calls handleVoiceCommand
+            // directly with its own token — identical dispatch path speech already uses, so a
+            // tapped category item drills in exactly like saying it would, and a tapped leaf
+            // command fires exactly like saying it would, no separate logic needed for either.
+            //
+            // This replaced a single concatenated Text (comma-separated, wrapped to multiple
+            // lines) — SwiftUI Text concatenation has no way to attach a tap target to just one
+            // segment, only to the whole Text as one unit, so per-item taps require separate
+            // tappable views instead. Traded natural multi-line wrapping for horizontal
+            // scrolling (same pattern already used for the toolbar and the pen color row) —
+            // matters most for big lists like Pattern's 14 pens or Colors' 24 colors.
+            VStack(alignment: .leading, spacing: isIPad ? 4 : 2) {
+                // Eddie's ask: tapping the group TITLE (not just its options) should act like
+                // saying "up" — go to the parent category, with the category just left
+                // highlighted in that parent's list, exactly like handleVoiceCommand's "up"
+                // token already does for real speech. Reusing that same token here rather than
+                // duplicating its parent-lookup logic — a tap on the title is just another way
+                // of saying "up". Chevron + tap only apply when there's an actual parent to go
+                // to — Tools is the root (no entry in categoryParent), so it gets plain
+                // non-tappable text instead of a misleading "up" affordance that would just
+                // re-show Tools.
+                let hasParent = VoiceCommandManager.categoryParent[display.categoryKey] != nil
+                HStack(spacing: 4) {
+                    if hasParent {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: textSize - 4, weight: .bold))
+                    }
+                    Text(display.category.name)
+                        .font(.system(size: textSize, weight: .bold))
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if hasParent { handleVoiceCommand("up") }
+                }
+                // Eddie's ask: if the option a spoken command just highlighted is scrolled out
+                // of sight, bring it into view — otherwise saying a word and having it match
+                // is invisible unless you'd already manually scrolled to it. ScrollViewReader
+                // + .id(item.token) (tokens are already unique per the "every item must be
+                // unique" rule, so they're safe to use as scroll-target ids directly).
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: isIPad ? 8 : 6) {
+                            ForEach(display.category.items, id: \.token) { item in
+                                let isHighlighted = item.token == display.highlightedToken
+                                Text(item.display)
+                                    .font(.system(size: secondarySize, weight: isHighlighted ? .bold : .regular))
+                                    .foregroundColor(isHighlighted ? .primary : .secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .fill(isHighlighted ? Color.yellow.opacity(0.35) : Color.black.opacity(0.05))
+                                    )
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        handleVoiceCommand(item.token)
+                                    }
+                                    .id(item.token)
+                            }
+                        }
+                    }
+                    .onChange(of: display.highlightedToken) { _, newToken in
+                        if let newToken {
+                            withAnimation { proxy.scrollTo(newToken, anchor: .center) }
+                        }
+                    }
+                    .onAppear {
+                        if let token = display.highlightedToken {
+                            proxy.scrollTo(token, anchor: .center)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, vPad)
+            .background(Color.yellow.opacity(0.15))
+        } else if voiceCommands.isListening || voiceCommands.authorizationDenied {
+            HStack(spacing: isIPad ? 10 : 6) {
+                Image(systemName: voiceCommands.authorizationDenied ? "exclamationmark.triangle.fill" : "waveform")
+                    .font(.system(size: iconSize))
+                    .foregroundColor(voiceCommands.authorizationDenied ? .orange : .red)
+                if voiceCommands.authorizationDenied {
+                    Text("Mic/speech permission denied")
+                        .font(.system(size: textSize, weight: .medium))
+                } else {
+                    // Always show raw live transcription — whatever was actually said, matched
+                    // or not, same as before this strip existed. The "✓ confirmed" line is
+                    // additive, not a replacement: it shows the last command that actually
+                    // fired, separately, so neither piece of information hides the other.
+                    //
+                    // Truncated to a fixed length, not shown in full — a stuck session (see
+                    // maxSessionDuration in VoiceCommandManager, added after a real report of
+                    // an entire phone call getting transcribed into this field) could otherwise
+                    // dump a huge wall of text here. No reason to show any of that beyond
+                    // enough to confirm the mic is picking something up.
+                    let heard = voiceCommands.lastHeardText
+                    let heardDisplay = heard.isEmpty ? "Listening…"
+                        : (heard.count > 40 ? String(heard.prefix(40)) + "…" : heard)
+                    // "Not recognized" used to render inline here — moved out to the
+                    // voiceUnrecognizedFlashText overlay above (higher render priority, times
+                    // out on its own), per Eddie's ask that an unrecognized utterance flash
+                    // temporarily rather than permanently replace this line's own content.
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(heardDisplay)
+                            .font(.system(size: textSize, weight: .medium))
+                        if !voiceCommands.lastFiredDisplay.isEmpty {
+                            Text("✓ \(voiceCommands.lastFiredDisplay)")
+                                .font(.system(size: secondarySize, weight: .semibold))
+                                .foregroundColor(.green)
+                        }
+                    }
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, vPad)
+            .background(Color(UIColor.secondarySystemBackground))
+        }
+    }
+
     // Place a stamp: append to placedStamps + layerOrder.
     // No empty drawing layer is created here — one will be lazily created on first stroke via onBeforeDraw.
     func appendStampToLayer(_ stamp: PlacedStamp) {
@@ -2694,6 +3540,10 @@ struct DrawScreen: View {
     @State private var stampRedoStack: [[PlacedStamp]] = [] // unused - kept for DrawingCanvas binding
     @State private var stampResizeStartSize: CGFloat = 0
     @State private var showStampMagicMenu: Bool = false
+    /// Toggled (not set true) by voice's "open stamps" — passed to StampToolButton's own
+    /// voiceOpenTrigger param, which reacts to any CHANGE, so toggling works every time even
+    /// if the picker was already opened/closed manually in between.
+    @State private var voiceOpenStampsTrigger: Bool = false
     @State private var showMenuTweak: Bool = false
     @AppStorage("stampPanelOffsetX_v3") private var savedMenuOffsetX: Double = 0
     @AppStorage("stampPanelOffsetY_v3") private var savedMenuOffsetY: Double = 0
@@ -3109,6 +3959,13 @@ struct DrawScreen: View {
                 // Reorder recent colors only on actual canvas use, not on mere
                 // selection in the picker — per direct decision, tapping a swatch
                 // should not reposition the row.
+                //
+                // Note: this always reflects line.color accurately now, including for voice
+                // color changes — setVoiceColor splits an in-progress stroke into two
+                // committed lines right when the voice command fires (old color, then new),
+                // so by the time any line actually reaches this closure, its color already
+                // is whatever should currently be selected. No special-casing needed here.
+                //
                 // Add colorB FIRST, then the primary color SECOND — RecentColors.add always
                 // moves whatever it's given to the very front, so adding line.color last is
                 // what guarantees it — not colorB — ends up as the true most-recent (index 0).
@@ -3929,6 +4786,24 @@ struct DrawScreen: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 12)
 
+                    voiceStatusStrip
+                        // Eddie's correction: "if its not recognized dont do anything... just
+                        // leave the last thing there... flash what they said for 3-5 seconds
+                        // with the 2nd line saying unrecognized... then go back to the last
+                        // thing." So this no longer touches voiceMenuDisplay at all — it just
+                        // shows a temporary flash ON TOP (see voiceStatusStrip's render
+                        // priority) that clears itself, restoring whatever was underneath.
+                        .onChange(of: voiceCommands.showNotRecognized) { _, isUnrecognized in
+                            guard isUnrecognized else { return }
+                            voiceUnrecognizedFlashText = voiceCommands.lastHeardText
+                            voiceUnrecognizedFlashToken += 1
+                            let myToken = voiceUnrecognizedFlashToken
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                                guard myToken == voiceUnrecognizedFlashToken else { return }
+                                voiceUnrecognizedFlashText = nil
+                            }
+                        }
+
                     VStack(spacing: 10) {
                         HStack(spacing: 8) {
                             // Video timeline / chapter editor
@@ -3997,6 +4872,7 @@ struct DrawScreen: View {
                             .padding(.trailing, 4)
                         }
 
+                        ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 12) {
                             // Text stamp button — "T"
                             Button {
@@ -4023,7 +4899,8 @@ struct DrawScreen: View {
                                 canvasSize: canvasSize,
                                 onPlace: { autoPlaceStamp() },
                                 onPlaceMultipleStamps: { ids in placeFullPhotoStamps(ids) },
-                                onPlaceMultipleEmojis: { emojis in placeMultipleEmojis(emojis) }
+                                onPlaceMultipleEmojis: { emojis in placeMultipleEmojis(emojis) },
+                                voiceOpenTrigger: voiceOpenStampsTrigger
                             )
 
                             // Pen Studio button — always just opens pen studio
@@ -4109,6 +4986,23 @@ struct DrawScreen: View {
                                         editingStampId = nil
                                     }
                                 )
+                            }
+
+                            // v1 voice commands toggle — experimental, see CLAUDE.md.
+                            Button {
+                                if voiceCommands.isListening {
+                                    voiceCommands.stop()
+                                } else {
+                                    voiceCommands.onCommand = { token in handleVoiceCommand(token) }
+                                    voiceCommands.start()
+                                    if let toolsCategory = VoiceCommandManager.voiceMenuCategories["menuTools"] {
+                                        voiceMenuDisplay = (category: toolsCategory, categoryKey: "menuTools", highlightedToken: nil)
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: voiceCommands.isListening ? "mic.fill" : "mic.slash")
+                                    .font(.system(size: 18, weight: .medium))
+                                    .foregroundColor(voiceCommands.isListening ? .red : .secondary)
                             }
 
                             Button {
@@ -4288,6 +5182,14 @@ struct DrawScreen: View {
 
                         }
                         .padding(.horizontal, 16)
+                        // Centers the row when it's narrower than the screen (iPad, plenty of
+                        // room — Eddie's ask) while leaving iPhone's scrolling completely
+                        // unaffected: minWidth only ever grows the row, never shrinks it, so
+                        // once real content outgrows the screen (iPhone) it just scrolls same
+                        // as before. Deliberately not device-conditional — this one line works
+                        // correctly on both without needing to branch/duplicate the button row.
+                        .frame(minWidth: UIScreen.main.bounds.width, alignment: .center)
+                        }
                         .padding(.bottom, 10)
                     }
                     .padding(.top, 10)
@@ -4596,6 +5498,21 @@ struct DrawScreen: View {
             }
         } message: {
             Text("You have an unfinished doodle from your last session.")
+        }
+        // Real device bug, from Eddie's own log: two independently-incrementing session
+        // counters running at once (e.g. "session #61...67" interleaved with "session
+        // #80...85", a constant ~19 apart, both stuck in an endless silence-timeout restart
+        // loop, mic picking up nothing real). Root cause: voiceCommands.stop() previously
+        // only ran from the mic button's own tap — if the mic was left ON and this DrawScreen
+        // went away without the user explicitly tapping it off first (navigating to another
+        // doodle, going back to a list, etc.), the OLD instance's VoiceCommandManager kept
+        // running in the background indefinitely, still holding the mic/AVAudioEngine. A NEW
+        // DrawScreen (its own fresh voiceCommands @StateObject) turning ITS mic on then had
+        // two real engines fighting over the same physical microphone/audio session — both
+        // getting immediate "No speech detected" from the contention, forever. stop() is safe
+        // to call unconditionally (VoiceCommandManager.stop() is a no-op if already stopped).
+        .onDisappear {
+            voiceCommands.stop()
         }
     }
 }

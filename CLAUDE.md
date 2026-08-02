@@ -1701,6 +1701,230 @@ Investigated and tested extensively. Pen lines and stamp positions are geometric
 
 ---
 
+## Built — v1 voice commands (experimental)
+
+**Why:** Eddie's own friction point — changing pen/color/layer mid-drawing means detouring to a panel or button, breaking flow. Explored several fixes (a "draw behind" toggle, a second-finger hold-modifier) before landing here; a second-finger touch was ruled out because it currently cancels the active stroke (separate, not-yet-investigated gesture conflict). Deliberately scoped tiny per Eddie's own call — "we don't even know if we want this" — to find out fast, cheaply, before investing in anything fancier like fuzzy phrase matching or real AI interpretation of loose speech.
+
+**New file: `VoiceCommandManager.swift`** — wraps `SFSpeechRecognizer` + `AVAudioEngine`, fully on-device (`requiresOnDeviceRecognition = true`, no audio/text ever leaves the device, no network dependency, no per-use cost). Exact-word matching only against a fixed 11-entry vocabulary (`undo`, `red`/`blue`/`green`/`black`/`yellow`, `thicker`/`thinner`, `new layer`, `eraser`/`pen`) — deliberately not fuzzy/synonym-tolerant yet. Continuously listens while active, restarting recognition immediately after each matched command (rather than waiting for `SFSpeechRecognizer` to decide the utterance is "final") so the next word can be heard fresh. `lastFiredPhrase` guards against the same word re-firing repeatedly as more partial-result transcriptions stream in for one utterance.
+
+**Wired into `DrawScreen.swift`:** a `@StateObject private var voiceCommands`, a mic toggle button next to the thickness picker (red mic = listening), and `handleVoiceCommand(_:)` — deliberately mirrors each existing button's own logic inline (undo, new-layer insertion) rather than refactoring those buttons to share code, per "never touch working code unless directly related." Additive only.
+
+**New permission strings added** (`project.pbxproj`, both Debug and Release configs — this project uses `INFOPLIST_KEY_*` build settings rather than a populated `Info.plist`, matching the existing camera/photo-library pattern): `NSMicrophoneUsageDescription`, `NSSpeechRecognitionUsageDescription`. First use will prompt for both.
+
+**First real device test: it heard every word correctly (including matching "undo," "green," "blue") but then got stuck — stopped hearing subsequent speech after a bit.** Root cause, found from the `[voicecmd]`-tagged logs Eddie pulled from Xcode: a runaway restart loop. `SFSpeechRecognizer` throws a routine "No speech detected" (`kAFAssistantErrorDomain` 1110) error during any normal pause, which the original code treated as just another reason to `restartRecognition()` — but canceling a recognition task doesn't stop its completion handler from still firing afterward, so a stray callback from the just-canceled session could trigger *another* restart, whose own stray callback triggered another, compounding into hundreds of loop iterations logged in seconds — starving the mic of any real chance to hear the next word. Also found: "red" is reliably misheard as "read" (a genuine homophone SFSpeechRecognizer favors), not a bug.
+
+**Fixed, three parts:** (1) added `read` as a second trigger phrase mapping to the same `red` token. (2) Added a `sessionToken` counter — each recognition session captures its own token when started, and every result/error callback checks its token against the current one before acting, so stray callbacks from an already-superseded session are silently ignored instead of triggering a second overlapping restart. (3) Added a `restartScheduled` re-entrancy guard and increased the restart delay from 0.15s to 0.4s, giving `AVAudioSession`/`AVAudioEngine` enough time to actually finish tearing down before being reinitialized. Brace/paren balance verified clean: `VoiceCommandManager.swift` 35/35 braces, 92/92 parens.
+
+**Not yet re-confirmed on device** — same standing caveat as everything else in this doc. Next step: same test as before (all 11 words, including saying "blue" then later "red" then "green" in sequence with natural pauses between), specifically watching whether the restart-storm pattern in the logs is gone and whether it keeps hearing speech reliably well past the first couple of words.
+
+**Restart storm fix confirmed working on device.** Real session logs, no more storm — clean single restarts, `restartScheduled` guard correctly caught duplicate restart attempts (e.g. a match and a routine silence-timeout both trying to restart around the same moment). Timing instrumentation added along the way (`sessionSetupStart`/`sessionListeningStart`) shows audio session setup between commands is fast and consistent — 44-182ms — so there isn't much latency to claw back on the system side; what read as "1-2s of lag" is mostly Eddie's own pause before speaking each word, which the logs can't distinguish from real processing time without adding actual voice-activity-detection (not built — not worth it unless real latency turns out to matter more later).
+
+**Explicitly scoped out for now: saying multiple command words rapidly in one breath (e.g. "red blue green").** Current design fires on the *first* matched word in an utterance and immediately restarts the session — so words spoken right after that first match are likely to get cut off mid-restart, not queued up. Real fix would mean not restarting on first match, instead tracking a set of already-fired phrases and only restarting when the user actually goes quiet — a genuine expansion from "one word, then restart" to "keep listening through a whole phrase." Eddie's call: stay one-word-at-a-time until proof-of-concept is actually validated, not before.
+
+**Reported by Eddie:** "when you're drawing in a color, if you voice to another color, it keeps drawing in the orig color even though the color picker shows the color you asked for as current... then when you stop drawing, it reverts back to the orig color."
+
+**Misdiagnosed the actual ask, twice.** First two fix attempts (`voiceColorPending` flag, gating `onStrokeCommitted`'s resync in increasing scope) treated "drawing continues in the old color mid-stroke" as an unfixable, expected constraint, and only tried to stop the picker from reverting *after* the fact. Both were confirmed-wrong on device (attempt 1: partial gate, `RecentColors.add(line.color)` still ran unconditionally and silently moved the old color back to index 0 anyway; attempt 2: gated the whole resync block, still reverted — turned out the picker-only framing was never going to satisfy the real ask). Eddie's pushback ("i thought that was the bug we're trying to fix... you mean you can't change color mid stroke?") surfaced the actual point of this feature, present since its original motivation (see "Built — v1 voice commands" above: wanting to change pen/color/layer *while actively drawing*, hands-free, no interruption) — a genuinely live, mid-stroke color change, not just a picker-display fix for whatever gets drawn next.
+
+**Real fix — live stroke splitting.** `setVoiceColor(_:)` (`DrawScreen.swift`) now checks if a stroke is actively in progress (`currentLine != nil`, `>1` points). If so: finalizes everything drawn so far as its own committed `DrawingLine` (in the OLD color, appended directly to `activeLayerLinesBinding` — deliberately bypassing the `onStrokeCommitted` resync for this split-off segment, since that would reorder the picker back to the old color and undo the very change being made), then seamlessly starts a brand new `currentLine` continuing from the exact same last point, in the NEW color, same pen type/second color/width. Because `DrawingCanvas`'s gesture handlers (`DrawingEngine.swift`) only check "is `currentLine` nil or not" on every touch event — not who set it or when — this new line picks up the still-active physical touch/pencil-down with zero interruption: one continuous gesture, two colors, in real time. One physical stroke = one undo step either way, since `onBeforeDraw`/`pushUndoSnapshot()` only fires once per gesture, not per split.
+
+This also made the whole `voiceColorPending` flag hack unnecessary — removed it entirely. By the time any line actually reaches `onStrokeCommitted` now, its `line.color` is always already accurate (the split guarantees it), so that closure is back to its original simple, unconditional form. Brace/paren balance verified clean: `DrawScreen.swift` 1173/1173 braces, 2581/2581 parens.
+
+**Confirmed working on device.** Eddie tested the live color split directly.
+
+---
+
+## Built — "top layer" / "bottom layer" voice commands
+
+**Follow-up to the color-split fix above.** Eddie asked for the same live mid-stroke technique applied to layer/depth changes — his original motivation for voice commands in the first place (changing pen/color/layer while actively drawing, hands-free, no interruption). Explicitly wanted this to work **without** the layers panel being open.
+
+**Design discussion:** first considered numbered addressing ("layer 1", "layer 2"...) — rejected: doesn't scale, requires tracking current layer count while drawing, conflates "select an existing layer" with "create a new one," and adds speech-recognition risk from more similar-sounding phrases. Also considered a relative "behind current position" command — rejected in favor of two fixed, predictable anchors instead: always the very top of the whole stack, or always the very bottom (directly above the background). No ambiguity about what either is relative to.
+
+**Two new vocabulary words** (`VoiceCommandManager.swift`, now 14 total): `"top layer"` → `topLayer`, `"bottom layer"` → `bottomLayer`. Neither is a substring of any existing command word or vice versa, so no collision risk in `checkForCommand`'s `text.contains(phrase)` matching.
+
+**`createAndSwitchLayer(atTop:)`** (`DrawScreen.swift`, new private func, shared by both cases): creates a new `DrawingLayer`, inserts it at `layerOrder`'s very end (top) or index 0 (bottom, right above the background), and switches to it — same bookkeeping as the existing "new layer" case (`explicitLayerSelection`, clearing `pendingInsertAboveStampId`/`selectedStampId`/`showStampMagicMenu`). Existing "new layer" command is untouched — it still inserts just above whatever's currently selected, which is a genuinely different, still-useful behavior; the new commands are two additional fixed jumps, not a replacement.
+
+If a stroke is actively in progress, splits it live exactly like `setVoiceColor(_:)` does: finalizes everything drawn so far onto the *current* layer (before switching, since `activeLayerLinesBinding` always targets whichever layer is presently active), then continues the same physical stroke as a new line on the new layer. Skips `pushUndoSnapshot()` in that case (the physical gesture already got one undo step at stroke-start) but calls it normally when triggered standalone, not mid-stroke — matching the existing "new layer" command's undo behavior.
+
+**Also fixed in passing:** a stray orphaned `s` character (`}  s`) at the end of the `"undo"` case in `handleVoiceCommand` — found while adding the new cases nearby. Would have broken compilation; unclear when it was introduced. Unrelated to this feature, fixed since it was directly in the function being edited.
+
+Brace/paren balance verified clean: `DrawScreen.swift` 1180/1180 braces, 2598/2598 parens; `VoiceCommandManager.swift` 37/37 braces, 110/110 parens.
+
+**Not yet confirmed on device.** Next step: say "top layer" and "bottom layer" both mid-stroke and standalone (not drawing), confirm a new layer is created at the right end of the stack each time, confirm mid-stroke splits render seamlessly, and confirm undo behaves as one step per physical gesture.
+
+---
+
+## Fixed — "thicker"/"thinner" voice commands out of sync with the thickness palette
+
+**Reported by Eddie:** the words work, but felt inconsistent — set to max thickness, say "thinner," barely any visible change, and the thickness palette shows nothing selected afterward.
+
+**Root cause:** original implementation (`case "thicker": lineWidth = min(130, lineWidth + 4)`, mirrored for "thinner") just added/subtracted a flat 4pt. `ThicknessPanel` (`StampTools.swift`) uses a fixed set of discrete preset steps (`[1, 2, 4, 8, 14, 22, 36, 60, 90]` on iPhone, plus `130` on iPad) and highlights the current one via exact equality — an arbitrary `lineWidth + 4` almost never lands exactly on a preset, so the palette shows nothing selected. Also explains the "barely changes" feeling at max thickness specifically: a flat 4pt is a ~3% change near 130 but a 100% change near 4 — the same absolute step feels wildly different depending on where you start. Bonus bug found in the same code: the old clamp used `min(130, ...)` unconditionally, but iPhone's own preset list caps at 90 (only iPad goes to 130) — so on iPhone, voice "thicker" could push past the top of what the palette itself even offers.
+
+**Fixed:** `ThicknessPanel.presetSizes(isPad:)` (`StampTools.swift`) is now a static func — single source of truth for the preset list, used by both the palette's own `sizes` computed property (unchanged behavior) and a new `stepLineWidth(thicker:)` (`DrawScreen.swift`) that the voice commands now call instead. It finds the actual next/previous preset above/below the current `lineWidth` and jumps straight to it, correctly respecting the iPhone/iPad-specific preset lists, and persists to `UserDefaults` the same key the palette itself writes (`lastEraserWidth`/`lastLineWidth` depending on `isEraser`) so it survives a relaunch consistently either way. Brace/paren balance verified clean: `StampTools.swift` 490/490 braces, 1319/1319 parens; `DrawScreen.swift` 1185/1185 braces, 2608/2608 parens.
+
+**Not yet confirmed on device.** Next step: at various starting thicknesses (not just max), say "thicker"/"thinner" and confirm the palette's checkmark tracks correctly each time, and confirm iPhone never lands on 130 (iPad-only preset).
+
+---
+
+## Built — pen style voice commands + layer-phrase synonyms
+
+**Pen styles:** Eddie asked for "a handful... include some distinctive ones... hair or vine or something... just enough to see it in action" — not the full `PenType` list (31 cases total), just enough to feel the concept before deciding whether to expand it. Added 6: `pencil`, `ink`, `marker` (familiar/plain), `neon`, `hairy`, `vine` (distinctive/visual). All single-color pens except `hairy`/`vine`, which are dual-tone (`usesSecondColor == true`) — voice doesn't set `colorB`, it just keeps whatever's already there, which is fine for a feel-test but means those two won't look their most distinctive until `colorB` also has a sensible value.
+
+**`setVoicePenType(_:)`** (`DrawScreen.swift`), same live-split pattern as `setVoiceColor(_:)`: `penType` is a `DrawingLine` field locked at stroke-start just like `color` is, so without splitting, a voice style change wouldn't visibly apply until the next stroke — same class of bug as the color revert, avoided this time by building it in from the start instead of discovering it after the fact. Persists to `UserDefaults` the same way the manual Pen Studio picker does (`pen.displayName.lowercased()`), so it survives a relaunch consistently either way.
+
+**Real collision found and fixed while adding these:** `"pencil"` contains `"pen"` as a literal prefix. `checkForCommand`'s matching (`text.contains(phrase)`) iterated a plain `Dictionary`, whose order is unspecified in Swift — saying "pencil" could have matched either the `"pen"` entry (wrong: just exits eraser mode) or the `"pencil"` entry (right: switches pen style), unpredictably, run to run. Fixed generally, not just for this one pair: added `sortedCommandWords`, a longest-phrase-first sorted array `checkForCommand` now iterates instead of the raw dictionary — guarantees a more specific/longer phrase always wins over a shorter one it happens to contain, and protects against the same class of bug for any future word choice, not just this one.
+
+**Layer command synonyms:** Eddie asked for "level top"/"level bottom"/"level up"/"up level"/"level down"/"down level" in addition to the existing "top layer"/"bottom layer" — reordered phrasings and "level"/"up"/"down" as alternate words for the same two actions (matches how he's used "up"/"down" language for top/bottom throughout this whole feature's design discussion, not a request for a third, different step-wise behavior). All 8 new phrases map to the same existing `topLayer`/`bottomLayer` tokens — zero changes needed in `handleVoiceCommand`, purely additive vocabulary in `VoiceCommandManager.swift`.
+
+**Vocabulary now 28 phrases total** (`VoiceCommandManager.swift`). Brace/paren balance verified clean: `VoiceCommandManager.swift` 39/39 braces, 112/112 parens; `DrawScreen.swift` 1189/1189 braces, 2624/2624 parens.
+
+**Not yet confirmed on device.** Next step: try each of the 6 pen words (mid-stroke and standalone), confirm the Pen Studio picker reflects the change afterward, and try a few of the new layer-phrase synonyms to confirm they trigger the same top/bottom behavior as the original two words.
+
+---
+
+## Fixed — voice feedback (heard text + menu popup) invisible, replaced with a canvas-bottom strip
+
+**Reported by Eddie:** no longer seeing the "listening…"/heard-text confirmation above the mic, and the new "pen colors" menu popup didn't appear either — even though the underlying commands (colors, layers, pen styles) were all still actually firing correctly.
+
+**Root cause:** both were `.overlay(alignment: .top)` attached to the mic button, using a negative `y` offset to float above it — `.offset(y: -28)` for the debug text, `.offset(y: -(60 + items.count * 18))` for the menu card. That mic button lives inside the bottom toolbar's `HStack`, which got wrapped in `ScrollView(.horizontal)` earlier this session (see "bottom toolbar is now a horizontal scroller" below) to fix it squishing on iPhone. A `ScrollView` clips its content to its own bounds — content pushed *above* that bounds via a negative offset gets silently clipped, invisible, even though the underlying state (`isListening`, `voiceMenuCategory`, etc.) was updating correctly the whole time. The two changes were unrelated when each was made, but the second one silently broke the first.
+
+**Fixed — moved out of the toolbar entirely, not just re-positioned.** Both old overlays removed from the mic button. Replaced with a single `voiceStatusStrip` (`DrawScreen.swift`, new `@ViewBuilder var`), inserted as a normal (non-overlay) row between the canvas and the toolbar — `voiceStatusStrip` sits right after the canvas's closing `.padding(.top, 12)` and before the toolbar's `VStack(spacing: 10) {`. Being a real layout row instead of a floating overlay, and living outside any `ScrollView`, means it can't be clipped by anything again the same way.
+
+**Also improved per Eddie's ask ("theres no confirmation when i say something... we need to do more than the small text we had above the mic"):** added `VoiceCommandManager.lastFiredDisplay` (`@Published var`, set in `checkForCommand` right when a phrase matches, to `phrase.capitalized`) — distinct from the existing `lastHeardText`, which is raw/noisy live transcription. The strip now shows a clear "✓ Blue"-style confirmation once something actually matches, falling back to live "Listening… [partial text]" before anything has. The menu popup content (category name + its items) moved into this same strip rather than a separate floating card.
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 40/40 braces, 118/118 parens; `DrawScreen.swift` 1198/1198 braces, 2649/2649 parens.
+
+**Confirmed working — strip was there all along, just easy to miss on iPad.** Eddie found it, not a layout/clipping bug this time — the fixed 13pt text just read as tiny on iPad's bigger screen. Bumped text/icon sizes and padding up specifically for iPad (`UIDevice.current.userInterfaceIdiom == .pad`, same device-conditional pattern `ThicknessPanel` already uses for its own preset sizing) — iPhone sizing untouched since it was already legible. Brace/paren balance verified clean again after: `DrawScreen.swift` 1198/1198 braces, 2650/2650 parens.
+
+**Regression caught by Eddie: raw heard-text feedback disappeared once anything matched.** He noted the pre-strip version always showed whatever was actually said, matched or not — that's a real, separate signal ("is the mic even hearing me") from "did a command fire." My original strip logic gave `lastFiredDisplay` permanent priority over `lastHeardText` once non-empty, so after the very first successful match in a session, live transcription was gone for good — you'd only ever see the last "✓ [command]" again, even for later utterances that matched nothing. Fixed: both now show simultaneously, two lines — live `lastHeardText` (or "Listening…") always on top exactly as before, "✓ [lastFiredDisplay]" as an additive second line only when non-empty, neither one hides the other. Brace/paren balance verified clean: `DrawScreen.swift` 1202/1202 braces, 2658/2658 parens.
+
+**Category words shortened — "pen colors" was unreliable.** Eddie reported SFSpeechRecognizer usually heard just "pen"/"pens" instead of the full "pen colors" phrase. Renamed to single words: `"colors"` → `menuColors` (display name "Colors"), `"styles"` → `menuStyles` (display name "Styles"); `"layers"` unchanged. Eddie's explicit call on the obvious ambiguity this creates: "colors" only means pen colors today, but will collide once a background-colors category exists — "we will deal with the background colors later," not solving it preemptively. Zero changes needed in `DrawScreen.swift` — `handleVoiceCommand`'s menu guard clause looks categories up generically by token via `VoiceCommandManager.voiceMenuCategories[token]`, so renaming tokens/names only touched `VoiceCommandManager.swift`. Brace/paren balance verified clean: `VoiceCommandManager.swift` 40/40 braces, 119/119 parens.
+
+**Not yet confirmed on device.** Next step: confirm the strip is comfortably legible on iPad now, and still fine on iPhone (unchanged there).
+
+**Bug found via real device log, not guessed: menu words falsely showed as "confirmed" after their popup closed.** Eddie: say "styles," the popup correctly lists Pencil/Ink/Marker/etc, then it "snaps back to styles with styles as the only option under it." Log he pulled showed only one clean match ("styles" → `menuStyles`, one restart, no duplicate) — ruling out a re-trigger. Real cause: `checkForCommand` recorded EVERY match into `lastFiredDisplay`, including menu/category words. Once the popup's 5-second auto-dismiss fired (`voiceMenuCategory = nil`), the strip fell back to its normal listening view, which then correctly showed "✓ Styles" — because "styles" genuinely was the last thing that matched — but that reads exactly like a broken leftover menu, since opening a discovery popup isn't a real applied action the way "blue" or "pencil" are. **Fixed:** `checkForCommand` now skips setting `lastFiredDisplay` when the matched token is a menu/category token (checked via `Self.voiceMenuCategories[token] == nil`) — only real leaf commands get the "✓ confirmed" treatment now. Brace/paren balance verified clean: `VoiceCommandManager.swift` 41/41 braces, 120/120 parens.
+
+## Fixed — bottom toolbar hugged the left edge on iPad instead of centering
+
+**Reported by Eddie:** the horizontal-scroll fix (see below) solved iPhone's squishing problem, but on iPad — plenty of room, no scrolling ever needed — the button row just sits left-aligned instead of centered.
+
+**Fixed:** one line, no restructuring. Added `.frame(minWidth: UIScreen.main.bounds.width, alignment: .center)` to the existing button row inside its `ScrollView`. `minWidth` only ever grows a view, never shrinks it — so on iPhone, where real content is wider than the screen, this has zero effect and scrolling works exactly as before; on iPad, where content is narrower than the screen, the row is forced to at least screen-width and its actual (smaller) content centers within that via `alignment: .center`. Deliberately not device-conditional (no `isIPad` branch) — avoided duplicating the ~300-line, 9-button `HStack` (with all its sheets/dialogs) across two code paths just for this. Brace/paren balance verified clean: `DrawScreen.swift` 1202/1202 braces, 2661/2661 parens.
+
+**Not yet confirmed on device.** Next step: confirm iPad shows the row centered, and iPhone is completely unaffected (still scrolls, no visual change).
+
+## Redesigned — voice readout logic, per Eddie's explicit mental model
+
+**Eddie's stated principle:** every categorized voice word is either a category title or one of its options. Saying either one should display the SAME thing — the category name plus its full option list — differing only in whether a specific option is highlighted. His bug report: say "styles," correctly see the full list; say "marker" next, and the readout became title="Marker"/list="Marker" — nonsensical, since "marker" belongs to the Styles category and should show the Styles list with Marker picked out, not replace the whole category with itself.
+
+**Root cause:** the old design only knew about the 3 bare category words themselves (`"colors"`, `"styles"`, `"layers"`) — leaf words like `"marker"` had no category association at all, so `handleVoiceCommand`'s menu guard clause simply didn't recognize them as belonging to anything, and they fell through to the plain single-line "✓ Marker" confirmation instead of any category context.
+
+**Fixed — real data model change, not a patch.** `VoiceCommandManager.VoiceMenuCategory.items` changed from `[String]` (display text only) to `[VoiceMenuItem]` (display text + the item's real command token), so a specific option can be identified, not just labeled. Added `VoiceCommandManager.tokenToCategoryKey: [String: String]` — a reverse lookup built once from `voiceMenuCategories`, mapping every category word AND every one of its item tokens back to that category's key (category words map to themselves). `DrawScreen`'s state changed from `voiceMenuCategory: VoiceMenuCategory?` to `voiceMenuDisplay: (category: VoiceMenuCategory, highlightedToken: String?)?`. `handleVoiceCommand`'s guard clause now looks up ANY incoming token via `tokenToCategoryKey` (not just the 3 bare category words) — if found, sets `voiceMenuDisplay` to that category with `highlightedToken` = nil for a bare category word or the token itself for a specific option, and only returns early (skipping the action switch) for bare category words; option words fall through and actually execute, same as always.
+
+**Rendering:** `voiceStatusStrip` builds one concatenated `Text` (per-item styled segments joined with `Text` `+`, not separate `Text` views in an `HStack`) so the item list wraps naturally like normal text instead of needing a custom flow layout. The highlighted item (if any) renders bold/primary-colored; the rest stay regular-weight/secondary.
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 45/45 braces, 138/138 parens; `DrawScreen.swift` 1203/1203 braces, 2672/2672 parens.
+
+**Scoping note:** `undo`, `thicker`/`thinner`, `eraser`/`pen` aren't part of any category yet, so they still just show the old plain "✓ [Command]" line, not a category readout — consistent with Eddie's principle in spirit (nothing *mis*-displays for them), just not fully extended to cover every word yet. Flagged for Eddie rather than assumed — worth confirming whether he wants those categorized too, or left as simple confirmations.
+
+**Not yet confirmed on device.** Next step: say "styles" (full list, nothing bold), then say "marker" (same Styles list, now with Marker bold) — confirm the category context stays grounded correctly instead of collapsing to just the one word.
+
+## Built — "Tools" category, "Not recognized" feedback, max session duration, heard-text truncation
+
+Four related asks from Eddie in one go, all voice-feedback polish.
+
+**"Tools" category:** per "every cmd should be in a category, except for category title cmds... so let's just call all these tools" — new `menuTools` category (`VoiceCommandManager.swift`) grouping `undo`, `thicker`, `thinner`, `eraser`, `pen`. Trigger word `"tools"`. Resolves the "scoping note" flagged in the previous entry — these five now get the same grounded category readout as colors/styles/layers. Stamps explicitly not built yet — Eddie's own call: "dont do stamps yet... proof of concept is a bit shakey again... lets just do the tools."
+
+**"Not recognized" feedback:** previously, an utterance that matched nothing just... showed nothing new. Added `VoiceCommandManager.showNotRecognized` (`@Published`), set by a new `markUnrecognizedIfNeeded()` — called right before a session restarts (silence timeout, final result, or the new max-duration timer below) if something was actually heard (`lastHeardText` non-empty) but nothing matched (`lastFiredPhrase` still nil). Strip's second line now shows "Not recognized" (orange) in that case. Real subtlety caught before shipping: `lastFiredDisplay` ("✓ [command]") never used to clear, so once anything succeeded once, a *later* failure would never be able to show "Not recognized" — it'd stay stuck showing the old success forever. Fixed by making success and failure mutually clear each other (a real match clears `showNotRecognized`; a real failure clears `lastFiredDisplay`) — the display now always reflects whichever outcome most recently actually happened, not just "has a success ever occurred."
+
+**Max session duration (real bug fix):** Eddie: "i just was on the phone and it recorded everything i just said... now its stuck... hitting the mic button off and on reset it." Root cause: the whole restart mechanism only ever fires from inside the recognition task's result/error callbacks — if a phone call or other audio-session disruption leaves a session receiving neither (which a call very plausibly could, since it takes over the shared audio session), nothing ever triggers a restart, and the session just keeps recording indefinitely. Added `maxSessionDuration: TimeInterval = 15` — a hard ceiling scheduled once per session in `beginListening()`, independent of the normal silence-timeout path, using the same stale-session-token guard as everything else here (a no-op if the session already restarted normally before the timer fires). Also calls `markUnrecognizedIfNeeded()` before forcing the restart, so a long unmatched ramble correctly shows "Not recognized" too, not silence.
+
+**Heard-text truncation:** per "if its not a valid cmd... we just wanna put the start of the text with an ellipses. no reason to show all of it" — directly motivated by the phone-call scenario, where `lastHeardText` could balloon to an entire conversation. `DrawScreen.voiceStatusStrip` now truncates the DISPLAYED text to 40 characters + "…" (the underlying `lastHeardText` itself is untouched — full text still available for matching, only the on-screen presentation is capped).
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 49/49 braces, 161/161 parens; `DrawScreen.swift` 1204/1204 braces, 2680/2680 parens.
+
+**Not yet confirmed on device.** Next step: say "tools" (confirm Undo/Thicker/Thinner/Eraser/Pen list appears), say something that matches nothing (confirm "Not recognized" shows), and — hardest to deliberately repro — confirm a stuck-session scenario now self-recovers within ~15s instead of needing the mic toggled off/on.
+
+## Fixed — category popup "snapped" to a broken-looking state after auto-dismiss
+
+**Reported by Eddie, methodically testing category by category:** "i say tools and tools comes up... then 5 secs later it snaps to just 'tools' and no 2nd line." Same underlying pattern across every category (colors/styles/layers/tools alike), not tools-specific — fixing it once covers all of them.
+
+**Root cause:** the 5-second auto-dismiss timer only ever cleared `voiceMenuDisplay`, handing control back to the plain listening view underneath — which then displayed whatever was still sitting in `lastHeardText` (e.g. "tools", untouched since it was said 5 seconds earlier) with no second line, since category words are deliberately excluded from the "✓ confirmed" treatment (see the earlier "menu words falsely showed as confirmed" fix). Stale heard-text plus a missing confirmation line reads exactly like a degraded/broken menu, even though nothing was actually wrong — it was just an unclean handoff between two display states.
+
+**Fixed (attempt 1, superseded — see below):** the dismiss timer also reset `voiceCommands.lastHeardText`, `lastFiredDisplay`, and `showNotRecognized` at the same moment it cleared `voiceMenuDisplay`, for a clean handoff instead of stale leftover text. This worked as intended, but Eddie's follow-up made clear the *timer itself* was the actual wrong design, not just the transition — see next entry.
+
+**Eddie's correction: the 5-second auto-dismiss shouldn't have existed at all.** "if i say tools im looking for a tool or i want to see all my options... so i say tools... then seconds later the whole thing disappears and it says listening... thats intended????" Fair — a menu you're actively reading shouldn't vanish on an arbitrary clock just because a few seconds passed.
+
+**Redesigned:** removed the timer (and the now-unused `voiceMenuDismissToken`) entirely. `voiceMenuDisplay` now persists indefinitely once set — until superseded by a new categorized command (replaces it with new content, same as always), an uncategorized command fires (clears it — the guard clause's existing `else` branch), or something goes unrecognized. That last case needed a new bridge: `voiceMenuDisplay` renders with priority over the plain listening view, so without an explicit trigger, an unrecognized utterance while a category was showing would be silently swallowed — meaningful new information (you said something and it *didn't* work) hidden behind stale-but-still-valid-looking category content. Added `.onChange(of: voiceCommands.showNotRecognized)` on `voiceStatusStrip` in `body` — when it flips true, clears `voiceMenuDisplay` so the "Not recognized" line can actually surface. Brace/paren balance verified clean: `DrawScreen.swift` 1204/1204 braces, 2684/2684 parens.
+
+**Not yet confirmed on device.** Next step: say "tools," wait well past 5 seconds without saying anything else, confirm the list stays up (no more auto-vanish). Then say something unrecognized while a category is showing, confirm it correctly swaps to "Not recognized" instead of the stale category persisting over it.
+
+## Fixed — "pencil" was unreachable, always resolved to the old "pen" command
+
+**Reported by Eddie:** "i cant get to pencil. it just goes to pen." Asked him to check the strip's own heard-text line first rather than guessing — same real-device-evidence approach that's worked all session — to tell apart two very different possible bugs: a matching-logic bug (heard "pencil" correctly, fired the wrong thing) versus a recognition-level mishearing (never actually heard "pencil" at all).
+
+**Root cause: recognition-level, same class of bug as "red" → "read" earlier.** "pen" turned out to be a word `SFSpeechRecognizer` is unusually eager to collapse things into — it's the same reason "pen colors"/"pen styles" got shortened a while back (Eddie reported those mostly came through as just "pen"/"pens"). Unlike the "red"/"read" case, there was no way to just add "pen" as an alternate trigger phrase for "pencil," because "pen" already meant something else — the command to exit eraser mode.
+
+**Fixed — Eddie's call: retire "eraser"/"pen" entirely, replace with longer, more distinct phrases.** `"eraser"` → `"eraser on"` (token `eraserOn`), `"pen"` → `"eraser off"` (token `eraserOff`). Updated everywhere the old tokens appeared: `commandWords`, the `menuTools` category's items (now "Eraser On"/"Eraser Off"), and `handleVoiceCommand`'s switch cases. Confirmed no other stray references to the retired string tokens remained in either file. This also fully frees up "pencil" — nothing in the vocabulary competes with it anymore. Brace/paren balance verified clean: `VoiceCommandManager.swift` 49/49 braces, 162/162 parens; `DrawScreen.swift` 1204/1204 braces, 2684/2684 parens.
+
+**Not yet confirmed on device.** Next step: say "pencil" — confirm the heard-text line now actually shows "pencil" and the Pencil style applies. Also re-test "eraser on"/"eraser off" work as the eraser toggle's new trigger phrases.
+
+## Fixed — category readout still going stale sometimes, even without the old 5s timer
+
+**Reported by Eddie:** "i was on tools... said thicker... then after a few secs... it says just thicker with no line 2." The timer was already removed, so this was a different, real bug.
+
+**Root cause:** `markUnrecognizedIfNeeded()` checked `!lastHeardText.isEmpty` as its signal for "something was said this session." But `lastHeardText` deliberately persists across session restarts (so the display doesn't blank awkwardly between them) — it does NOT get cleared just because a new session started. So: say "thicker" (matches, `lastHeardText` = "thicker", session restarts) → go quiet → the *new* session's silence-timeout fires → `lastFiredPhrase` is nil (correctly reset for the new session) but `lastHeardText` is STILL "thicker" (stale, from the session that already succeeded) → the check incorrectly concluded the new (silent) session was an unrecognized utterance, clearing `lastFiredDisplay`/`voiceMenuDisplay`'s highlight context even though nothing new was actually said at all.
+
+**Fixed:** added `heardAnythingThisSession: Bool`, reset to `false` at the start of every `beginListening()` (alongside `lastFiredPhrase`/`showNotRecognized`), set `true` only when an actual (non-empty) transcription arrives *during that specific session*. `markUnrecognizedIfNeeded()` now checks this instead of `lastHeardText`'s staleness-prone emptiness. Brace/paren balance verified clean: `VoiceCommandManager.swift` 50/50 braces, 163/163 parens.
+
+**Not yet confirmed on device.** Next step: say "thicker" while Tools is showing, then go quiet for well past a normal silence-timeout cycle — confirm the Tools/Thicker readout now stays exactly as it was instead of degrading to a bare "thicker" with no second line.
+
+---
+
+## Restructured — "Tools" became the root of the whole category tree
+
+**Eddie's ask:** "right now we're using tools as a category to put our misc... we need a top category that holds all other categories... so lets make that tools... you should be able to get to anywhere from the tools." Also: move the current Tools items (Undo/Thicker/Thinner/Eraser On/Eraser Off) into their own new "Misc" category, since they're not really "tools" themselves, just what didn't have a home yet.
+
+**Data changes only — the dispatch/rendering architecture already supported this.** This is exactly the arbitrary-depth nesting Eddie described a few messages earlier ("the options under a category also be category titles... Paint becomes the category title and the paint styles appear below") — it just hadn't been exercised with real data yet. `VoiceMenuItem.token` already meant two different things depending on context (a real leaf command, or another category's own key) without needing a new field for it — an item "is" a sub-category reference exactly when its token also happens to be a key in `voiceMenuCategories`.
+
+New `"menuMisc"` category holds what used to live directly under Tools. `"menuTools"` redefined: its items are now ALL sub-category references — `VoiceMenuItem(display: "Colors", token: "menuColors")` and so on for Styles/Layers/Misc — not leaf commands. New trigger word `"misc"` added so Misc is also reachable directly, same as every other category.
+
+**Real bug caught before it shipped, not after:** `tokenToCategoryKey`'s original construction iterated categories in Dictionary order (unspecified in Swift) and let LATER entries silently overwrite EARLIER ones. Since Tools' items now reference "menuColors" as a token, and "menuColors" is ALSO a category's own self-mapped key, whichever got written last would win unpredictably — meaning "colors" could sometimes incorrectly resolve to "belongs to Tools" instead of "is Colors, directly," breaking Eddie's explicit rule ("each item must be unique so we can cut thru all the layers to get to anything immediately"). Fixed with two ordered passes: every category maps to itself first (always wins, unconditionally), then a second pass fills in only genuine leaf items — explicitly skipping any item whose token is itself a category key, so sub-category references can never overwrite a category's own self-mapping regardless of iteration order.
+
+**Traced through by hand, not just assumed correct:** say "tools" → shows Colors/Styles/Layers/Misc, nothing highlighted. Say "colors" next → drills straight into Colors' own Red/Blue/Green/Black/Yellow list, fully replacing the Tools view (not just highlighting "Colors" within it) — matches "Paint becomes the category title" exactly. Say "blue" next → Colors list stays, Blue highlighted, and the actual color-change action fires. Zero changes needed in `DrawScreen.swift` — the existing generic, token-driven dispatch and rendering logic already handled this correctly once the data and the priority bug were fixed.
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 51/51 braces, 174/174 parens.
+
+**Not yet confirmed on device.** Next step: say "tools," confirm the four sub-categories list correctly; drill into each one (say "colors", "styles", "layers", "misc") and confirm each shows its own real items, not stuck showing Tools; confirm every category is still directly reachable without going through "tools" first.
+
+---
+
+## Built — voice menu/discoverability layer (Eddie's "hierarchical menu" concept)
+
+**The idea, from Eddie's own framing:** voice commands shouldn't require memorizing a whole vocabulary up front. Borrowing the Mac menu-bar/hotkey model — a menu exists so you can discover a shortcut, but once you know it, you never need to open the menu again. Say a category name ("Pen Colors"), see a temporary on-screen list of what's in it; say a leaf word directly (known or just-learned), it fires immediately, menu or no menu.
+
+**Deliberately additive, not a rewrite.** Every leaf word already worked standalone (that's the whole flat vocabulary built so far) — categories only add a discovery aid on top, they're not a required navigation gate. No changes to how any existing command actually executes.
+
+**`VoiceCommandManager.VoiceMenuCategory`** (new struct: `name`, `items: [String]`) + `voiceMenuCategories: [String: VoiceMenuCategory]`, keyed by three new command tokens. Three new spoken category words added to `commandWords`: `"pen colors"` → lists Red/Blue/Green/Black/Yellow, `"pen styles"` → Pencil/Ink/Marker/Neon/Hairy/Vine, `"layers"` → New Layer/Top Layer/Bottom Layer. Named "Pen Colors" specifically (not just "Colors") per Eddie's own call, to leave room for a future "Background Colors" category without ambiguity. `items` are display-only — the real matching still runs against the existing leaf phrases in `commandWords`, completely unchanged.
+
+**`handleVoiceCommand` guard clause** (`DrawScreen.swift`, top of the function, before the existing switch): if the incoming token is a menu-category token, toggle `voiceMenuCategory` (open if different/closed, close if the same category is said again) and return early — doesn't fall into the real command switch at all. Any real command past that point unconditionally clears `voiceMenuCategory` first, same as picking a real menu item closes the menu. Auto-dismiss after 5 seconds via a bumped `voiceMenuDismissToken`, same stale-callback-token pattern `VoiceCommandManager` already uses for session restarts — guards against an old timer closing a *different*, newer menu that opened in the meantime.
+
+**Visual popup**: a second `.overlay(alignment: .top)` on the mic button, separate from the existing TEMP debug telemetry bubble (offset further up so they don't collide) — a small rounded card, category name as a bold header, each item listed below, positioned above the toolbar so it never blocks canvas drawing. Height-aware offset (`60 + items.count * 18`) so longer lists (Pen Styles, 6 items) don't get clipped against a shorter list's fixed position.
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 40/40 braces, 117/117 parens; `DrawScreen.swift` 1199/1199 braces, 2652/2652 parens.
+
+**Not yet confirmed on device.** Next step: say "pen colors," confirm the popup appears listing the right items and doesn't block drawing; say "blue" and confirm the popup closes AND blue is selected; say "pen colors" twice in a row and confirm it opens then closes; let one sit for 5+ seconds untouched and confirm it auto-dismisses.
+
+---
+
+## Built — bottom toolbar is now a horizontal scroller
+
+**Reported by Eddie:** the bottom tool row (T, stamp, Pen Studio, mic, thickness, undo, redo, Clear, layers panel) was squishing on iPhone — the voice mic button in particular was crowding out Clear. Eddie also wants to add more tools here going forward, which would only make this worse.
+
+**Fixed:** wrapped the row's `HStack(spacing: 12)` (`DrawScreen.swift`, ~line 4218-4539) in a `ScrollView(.horizontal, showsIndicators: false)` — same pattern the pen color row above it already uses. Deliberately touched only the opening/closing lines of the HStack, none of the 9 buttons or their sheets/dialogs in between. Brace/paren balance verified clean: `DrawScreen.swift` 1190/1190 braces, 2625/2625 parens.
+
+**Not yet confirmed on device.** Next step: confirm the row scrolls smoothly on iPhone and nothing gets clipped/squished anymore, including once the next new tool (not yet specified by Eddie) is added.
+
+---
+
 ### Fixed — video export ignored drawing-layer opacity (stamps were unaffected)
 
 **Reported by Eddie:** in an exported doodle video, a stamp layer's opacity renders correctly, but a drawing layer's opacity is effectively ignored — it reads as fully opaque regardless of the layer's actual opacity setting.
@@ -1710,6 +1934,376 @@ Investigated and tested extensively. Pen lines and stamp positions are geometric
 **Fixed:** capture a fixed snapshot (`baseBeforeStroke = runningComposite`) once, before a stroke's chunked reveal begins, and composite each frame's delta against that fixed snapshot instead of the constantly-mutating `runningComposite` — matching the pattern the `needsFull` branch already used correctly. Brace/paren balance verified clean after the change: `DoodleVideoExport.swift` 260/260 braces, 646/646 parens.
 
 **Not yet confirmed on device** — same standing caveat as everything else in this doc; this environment can't compile or run Swift. Next step: create a doodle with a drawing layer opacity below 100%, export a video, and confirm the layer's transparency actually shows through in the exported video instead of reading as opaque.
+
+---
+
+## Built — Tools menu now shown by default when voice mode turns on
+
+**Eddie's ask:** "when u turn on voice at the start u should see tools" — previously the voice strip just said "Listening…" with no category shown until you actually spoke a category word.
+
+**Fixed:** in the mic toggle button's `start()` branch (`DrawScreen.swift`, ~line 4463), immediately after `voiceCommands.start()`, set `voiceMenuDisplay` to the Tools root category (`VoiceCommandManager.voiceMenuCategories["menuTools"]`, `highlightedToken: nil`) so the full top-level tree (Colors/Styles/Layers/Misc) is visible the instant the mic turns on, without needing to say "tools" first. No changes to the matching/dispatch logic — this only seeds the initial display state. Brace/paren balance verified clean: `DrawScreen.swift` 1205/1205 braces, 2685/2685 parens.
+
+**Also answered for Eddie, no code change:** how `checkForCommand` actually matches speech — it's a flat search over the *entire* vocabulary (`sortedCommandWords`, longest-phrase-first) via `text.contains(phrase)`, with no awareness of what's currently displayed. Explained why prioritizing the displayed category's words first wouldn't change which command fires (every phrase is globally unique by design, so context can't disambiguate anything) and wouldn't meaningfully speed anything up (searching ~35 short phrases is already effectively free). Flagged a more promising, different lever instead: `SFSpeechRecognitionRequest.contextualStrings`, a real Apple API for biasing the recognizer's own transcription toward specific words — could plausibly help with actual mishearing (the same class of bug as "pencil" → "pen" and "red" → "read") rather than anything downstream of transcription. Not yet implemented — raised as an option for Eddie to weigh in on.
+
+**Not yet confirmed on device.** Next step: turn voice mode on and confirm Tools (Colors/Styles/Layers/Misc) appears immediately, before saying anything.
+
+---
+
+## Built — "up" voice command (tree navigation)
+
+**Eddie's ask:** "'up' should take you up a layer in the tree" — a way to back out of a sub-category to its parent without needing to re-say "tools" from scratch.
+
+**Added:** new token `"up"` in `commandWords` (`VoiceCommandManager.swift`) — deliberately not a category word and not a real leaf command, so it's checked before the categorized-token guard in `handleVoiceCommand`, not inside it. Safe from colliding with the existing "up level"/"level up" (topLayer synonyms) since `sortedCommandWords` already checks longer phrases first — "up level" wins over "up" whenever both are present.
+
+New reverse map `VoiceCommandManager.categoryParent: [String: String]` (child category key -> parent category key), built by scanning every category's items for sub-category references (same technique `tokenToCategoryKey` already uses to tell a leaf from a nested category). "menuTools" has no entry — it's root.
+
+`voiceMenuDisplay`'s tuple gained a `categoryKey: String` field (previously only `category` + `highlightedToken` — no way to look up "whose parent is this" without also knowing its own key). Updated all three write sites (`handleVoiceCommand`'s categorized-word guard, the mic-toggle Tools default, and the new "up" branch) to set it. Saying "up" moves `voiceMenuDisplay` to the parent category, with the category you just left highlighted in the parent's list (so it reads like "you were here, this is where that lives"). If nothing's displayed, or you're already at Tools (root, no parent), "up" shows Tools — same fallback as turning voice mode on. Brace/paren balance verified clean: `VoiceCommandManager.swift` 54/54 braces, 180/180 parens; `DrawScreen.swift` 1208/1208 braces, 2689/2689 parens.
+
+**Not yet confirmed on device.** Next step: say "styles," then "up," confirm it lands back on Tools with Styles highlighted; say "up" again from Tools and confirm it just re-shows Tools (no crash/blank state); say "up" with nothing said yet this session and confirm it shows Tools.
+
+---
+
+## Built — Styles is now the first real 3-tier branch (Styles -> Basic/Paint/Pattern -> pens)
+
+**Eddie's ask:** "what about the styles? those should be the style categories... so that will be our first 3 tier part... styles, then the style categories, then the pens." Styles had been a flat list of 6 pens directly under it — he wants a real middle tier of style categories between "Styles" and the individual pen words.
+
+**Used the app's own real categories, not invented ones:** `PenStudioSheet` (`DrawScreen.swift`) already groups every `PenType` into three tabs — Basic, Paint, Pattern (see `PenCategory` enum + `penCategories` dict, ~line 702). Voice now mirrors that exact grouping rather than making up a separate voice-only taxonomy.
+
+**`VoiceCommandManager.swift`:** `menuStyles`'s items are now 3 SUB-CATEGORY references (`menuStylesBasic`, `menuStylesPaint`, `menuStylesPattern`) instead of 6 leaf pens directly — same pattern `menuTools` already uses for Colors/Styles/Layers/Misc. Pencil/Ink/Marker/Neon moved into `menuStylesBasic`; Hairy/Vine moved into `menuStylesPattern`. New command words `"basic"`, `"paint"`, `"pattern"` added, each independently reachable standalone (Eddie's "every item must be unique" rule) — same as every other category word.
+
+**Paint tab was empty** (voice had no pens from it yet) — added `"brush"` as its first entry. Picked brush specifically because it's single-color: unlike Hairy/Vine (both dual-tone pens under the hood, per `PenType.usesSecondColor`), it needed zero new colorB plumbing — `setVoicePenType`'s existing live stroke-splitting logic already carries through the pen's own required color count unchanged. New case `"brush": setVoicePenType(.brush)` added to `handleVoiceCommand`'s switch.
+
+**No new navigation code needed** — `categoryParent` and `tokenToCategoryKey` (both from the "up" command work above) are fully generic/data-driven, scanning `voiceMenuCategories` however deep it goes. Adding a 4th tree level "just worked": saying "styles" shows Basic/Paint/Pattern, saying "basic" (standalone or from within Styles) shows Pencil/Ink/Marker/Neon, saying "up" from there returns to Styles, saying "up" again returns to Tools. Brace/paren balance verified clean: `VoiceCommandManager.swift` 54/54 braces, 194/194 parens; `DrawScreen.swift` 1208/1208 braces, 2690/2690 parens.
+
+**Not yet confirmed on device.** Next step: say "styles" (should show Basic/Paint/Pattern, not pens directly anymore); say "basic" (should show Pencil/Ink/Marker/Neon); say "brush" standalone and confirm it actually switches the pen and shows under Paint; walk "up" from Basic all the way back to Tools.
+
+---
+
+## Built — Colors expanded to the full real 24-color app palette
+
+**Eddie's ask:** "with colors we want a bunch more... white, purple, flesh, brown, pink, etc." Voice only had 5 colors (red/blue/green/black/yellow) — the real app has a much bigger palette already.
+
+**Used the existing palette, not invented colors:** `paletteColors: [Color]` (`DrawingEngine.swift` ~line 3401) is the actual 24-color array both the pen color picker and canvas color picker already draw from. Added voice words for the remaining 19: White, Orange, Purple, Light Blue, Brown, Flesh, Gray, Pink, Violet, Teal, Dark Teal, Forest Green, Lime, Navy, Maroon, Gold, Dark Gold, Dark Gray, Light Gray — same naming the array's own inline comments already use (e.g. "flesh/skin" -> "Flesh", "hot pink" -> "Pink").
+
+**`handleVoiceCommand`'s new cases reference `paletteColors[n]` by index** rather than re-declaring color values (e.g. `case "flesh": setVoiceColor(paletteColors[10])`) — so voice always matches whatever the real pickers show, even if the palette's RGB values are ever tuned later, same reasoning as thickness referencing `ThicknessPanel.presetSizes` instead of its own hardcoded numbers.
+
+**"Dark X"/"light X" pairs are safe** (dark teal vs. teal, dark gold vs. gold, dark/light gray vs. gray, light blue vs. blue) — the longer phrase is checked first by `sortedCommandWords`' existing longest-first sort, same protection that already keeps "pencil" safe from "pen".
+
+`menuColors`'s item list reordered to match `paletteColors`' own index order (not alphabetical), so the voice readout reads in the same order as the actual color grid. Brace/paren balance verified clean: `VoiceCommandManager.swift` 54/54 braces, 216/216 parens; `DrawScreen.swift` 1208/1208 braces, 2710/2710 parens.
+
+**Not yet confirmed on device.** Next step: say "colors" and confirm all 24 show up in the right order; try a few of the new ones (flesh, dark teal, light gray) and confirm the actual stroke color matches the real picker's swatch for that name.
+
+---
+
+## Built — full pen list + new Stamps and Background voice categories (Tools now has 6 branches)
+
+**Eddie's asks, across a few messages:** fill in the rest of Styles' Basic/Paint/Pattern tabs with real pens; add Stamps and Background as new top-level Tools branches; clarified along the way that the "category action" naming idea from earlier isn't a blanket rule — see the naming-convention discussion below.
+
+**Naming convention, settled:** matching is still 100% flat/global — `checkForCommand` has zero awareness of what category is displayed, full phrase vs. full transcript, same as day one. Eddie confirmed he wants to keep every phrase globally unique rather than have bare words like "up" mean different things depending on which category is showing ("lets stay with keeping things unique... we wont have dupes like up"). So "category + action" phrasing (e.g. a hypothetical "layer up") is NOT a rule applied everywhere — it's only reached for when a genuinely generic/overloaded word (mostly directional: up/down/forward/back) would otherwise collide with something already in the vocabulary. Whenever a distinct natural word exists instead, that's used, no prefix needed — this whole batch of new commands is a real example of that in practice: e.g. Background's Opaque/Transparent/Blurrier/Clearer/Vivid/Dull instead of three sliders all fighting over "more"/"less".
+
+**Styles filled in** — every remaining `PenType` case from `PenStudioSheet.penCategories` (`DrawScreen.swift`) added: Basic gained Chalk/Calligraphy/Gradient/Alternating/Reactive/Rainbow; Paint gained Watercolor/Spray/Airbrush/Smoke/Split/Trim/Tube; Pattern gained Braid/Thorns/Ladder/Chain Link/Splatter/Confetti/Hearts/Sparkle/Dotted/Dashed/Bubble/Stars. All single bare words, no collisions with anything existing. Dual-tone pens (colorB) needed no new plumbing — `setVoicePenType` already carries through whatever colorB is currently set, same as hairy/vine already proved.
+
+**Stamps** (new `menuStamps` category, added to `menuTools`) — every leaf action mirrors a real `StampMagicMenu` button 1:1 (`stampMagicMenuView`'s `onTransform`/`onDelete`/`onDupe`/`onResizeBy` closures), acting on `selectedStampId` — voice manipulates whichever stamp is already selected (tapped) on canvas, it doesn't pick the stamp itself, matching Eddie's stated goal ("the only thing u have to do is draw and select pics and stamps"). Two sub-categories purely for discovery (Transform: Flip/Rotate/Bigger/Smaller; Order: Forward/Backward/Front/Back), plus flat Delete/Duplicate. New DrawScreen functions `flipSelectedStamp`/`rotateSelectedStamp`/`resizeSelectedStamp`/`deleteSelectedStamp`/`duplicateSelectedStamp` — each copied field-for-field from the real closure it mirrors rather than refactoring the original into a shared helper (existing button behavior untouched). Flip only does horizontal for now (the real menu has separate flipH/flipV buttons, voice only exposes one "Flip" word so far). Order reuses the existing `moveStampLayer(id:forward:toExtreme:)` directly, which already pushes its own undo snapshot. Resize deliberately pushes no undo (fixed ±20% step per call) — matches the real `onResizeBy`'s own continuous-drag behavior (only the drag's start pushes one undo, not every delta), same reasoning Thicker/Thinner already established.
+
+**Deliberately NOT added yet: a voice command to add a brand-new stamp.** Looked for a clean "camera roll -> new stamp" flow to mirror and it doesn't cleanly exist — the real path is indirect (set a photo as the *background* first, then a context-menu "Use as Stamp" on it) or via manually picking a built-in/custom stamp from a tray (a visual selection, out of scope per Eddie's own "selecting stamps stays manual" rule). Flagged to Eddie rather than guessing at new UI; revisit once there's a real answer for what "add a stamp" should mean from voice.
+
+**Background** (new `menuBackground` category, added to `menuTools`) — stepped nudges mirroring `BackgroundEditorView`'s real sliders exactly (`bgOpacity` 0.05...1, `bgBlur` 0...20, `bgBrightness` -0.5...0.5, `bgSaturation` 0...1), same "step, don't drag" pattern `stepLineWidth` already established for Thicker/Thinner — new functions `stepBgOpacity`/`stepBgBlur`/`stepBgBrightness`/`stepBgSaturation`, no undo push (many-small-taps, not a one-shot decision, same reasoning as stamp resize). "Remove" mirrors the real "Clear Background" confirmation-dialog action exactly (clears `canvasBackgroundImage`, resets offset/zoom, pushes one undo). "Camera Roll" just flips `showCanvasImagePicker = true` — the same `@State` the real "+" button in the background picker already drives — you still tap the actual photo.
+
+**Tools now has 6 branches**: Colors, Styles (itself 3 deep: Basic/Paint/Pattern), Layers, Stamps (2 deep: Transform/Order), Background, Misc. `categoryParent`/`tokenToCategoryKey`/the "up" command needed zero changes — fully generic, handled the extra depth and branches automatically, same as when Styles grew its own sub-tiers. Brace/paren balance verified clean: `VoiceCommandManager.swift` 54/54 braces, 278/278 parens; `DrawScreen.swift` 1234/1234 braces, 2803/2803 parens.
+
+**Not yet confirmed on device.** Next step: say "stamps" (should show Transform/Order/Delete/Duplicate); tap a placed stamp, then say "bigger"/"rotate"/"delete" and confirm each one actually acts on that stamp; say "background" and try each slider word, confirm the preview responds and stays within its real range; say "camera roll" under Background and confirm the real photo picker opens.
+
+---
+
+## Fixed — unrecognized speech wiped the current menu instead of just flashing
+
+**Root cause of "it suddenly goes back to Listening…":** Eddie was talking near a TV. Ambient/background audio getting transcribed during one of the frequent session restarts can get flagged as "heard but never matched a command" (`showNotRecognized`), and the previous behavior (`.onChange(of: voiceCommands.showNotRecognized) { voiceMenuDisplay = nil }`) cleared whatever category was on screen the instant that happened — so a stray TV sound could wipe out `voiceMenuDisplay` mid-session with no way to tell it wasn't something Eddie did.
+
+**Eddie's fix, verbatim:** "if its not recognized dont do anything... just leave the last thing there... flash what they said for 3-5 seconds with the 2nd line saying unrecognized... then go back to the last thing."
+
+**Implemented exactly that.** `voiceMenuDisplay` is no longer touched by unrecognized speech at all — the category/menu on screen persists through a misfire now, same as it already persists through everything else. Two new `@State` vars in `DrawScreen.swift`: `voiceUnrecognizedFlashText: String?` (the heard text captured at the moment it fired — `voiceCommands.lastHeardText` itself keeps moving as new sessions start, so it has to be snapshotted) and `voiceUnrecognizedFlashToken: Int` (stale-timer guard, same pattern as `VoiceCommandManager`'s own `sessionToken`, so an old 4-second dismiss timer can't clear a flash that got refreshed by a second unrecognized utterance in the meantime).
+
+The `.onChange(of: voiceCommands.showNotRecognized)` handler now snapshots the heard text, bumps the token, and schedules a dismiss 4 seconds out (guarded by the token). `voiceStatusStrip` gained a new highest-priority render branch — heard text + "Unrecognized" in orange, `Color.orange.opacity(0.15)` background to read as distinct from the category popup's yellow and the normal strip's gray — shown only while `voiceUnrecognizedFlashText != nil`, falling through to whatever was already there (category menu or plain listening) once it clears itself.
+
+**This is the one deliberate exception to "no auto-dismiss timers"** — Eddie's earlier "no timer" ruling was specifically about `voiceMenuDisplay` (an intentional, actively-read menu he asked to see), not this (a passive, transient "that didn't register" notice). Removed the now-dead inline "Not recognized" text that used to live inside the plain-listening branch — unreachable in practice now, since the new flash always wins the moment `showNotRecognized` fires, and `showNotRecognized` itself typically resets `false` again (next session's `beginListening`) well before the flash's own 4-second timer would've expired anyway.
+
+**Also made a real match interrupt a still-showing flash immediately**, not after its own 4s timer — `handleVoiceCommand` clears `voiceUnrecognizedFlashText` as its very first line, since reaching that function at all means something just matched for real, which should always win instantly over a stale "Unrecognized" from a moment earlier. Brace/paren balance verified clean: `DrawScreen.swift` 1237/1237 braces, 2824/2824 parens.
+
+**Not yet confirmed on device.** Next step: say something unrecognized while a category is showing (e.g. "styles" then gibberish) and confirm Styles stays up underneath a temporary orange "Unrecognized" flash that clears itself after a few seconds; say two unrecognized things back-to-back and confirm the flash refreshes/extends rather than flickering; confirm a real match still works normally while a flash is showing (interrupts it immediately, same as everything else already supersedes voiceMenuDisplay).
+
+---
+
+## Fixed — two voice sessions running at once, mic picking up nothing real
+
+**Reported by Eddie, with a device log:** "its not hearing me at all in this version but the logs keep cranking out." The log showed two independently-incrementing session counters running in parallel — "session #61...67" interleaved with "session #80...85", a constant 19 apart the whole way through — both stuck in a tight silence-timeout-then-restart loop (`kAFAssistantErrorDomain` code 1110, "No speech detected"), over and over, never actually catching real speech.
+
+**Root cause:** `voiceCommands.stop()` only ever ran from the mic toggle button's own tap — there was no `.onDisappear` (or any other lifecycle hook) tearing it down when `DrawScreen` itself went away. If the mic was left ON and Eddie navigated away from that doodle (back to a list, opened a different doodle, etc.) without explicitly tapping the mic off first, the OLD `DrawScreen`'s `VoiceCommandManager` kept running indefinitely in the background, still holding the microphone and its own `AVAudioEngine`. A NEW `DrawScreen` (its own fresh `voiceCommands` — it's a per-instance `@StateObject`) turning ITS mic on then had two real, independent engines fighting over the same physical microphone/audio session at once — each one getting immediate "No speech detected" from the contention, forever, which is exactly why nothing was being heard despite the logs actively running. A single instance's `sessionToken` can only ever produce one strictly-increasing sequence (it's `@MainActor`-serialized, no race possible within one instance) — two parallel counters with a stable constant offset is only possible with two genuinely separate instances, which is what confirmed the diagnosis before writing any fix.
+
+**Fixed:** added `.onDisappear { voiceCommands.stop() }` to `DrawScreen`'s body (`DrawScreen.swift`, end of `var body`, alongside the existing `.onAppear`/`.alert` lifecycle handling). `VoiceCommandManager.stop()` is already safe to call unconditionally — a no-op if nothing's currently listening (just resets already-false/already-nil state) — so this can't break the normal "mic already off" case. Now any `DrawScreen` that leaves the view hierarchy, for any reason, always releases the mic, so there can never be more than one live listening session at a time from ordinary in-app navigation. Brace/paren balance verified clean: `DrawScreen.swift` 1238/1238 braces, 2832/2832 parens.
+
+**Not yet confirmed on device.** Next step: turn voice on, navigate away from the doodle (back to gallery/list) without tapping the mic off, open a different doodle and turn ITS mic on, confirm only one session's worth of `[voicecmd]` log lines appears — no more interleaved/parallel session counters.
+
+---
+
+## Built — "go up"/"last" synonyms, Layers reorder + panel open/close, Open Stamps
+
+**Eddie's ask:** two more phrases for the tree-nav "up" command ("go up", "last"); reorder commands and real-palette open/close for Layers; a way to enter stamp mode by voice.
+
+**"go up"/"last"** — both map to the exact same "up" token, same as every other synonym pair in this file (e.g. "top level"/"level top" all firing `topLayer`). No new logic — `handleVoiceCommand`'s existing `if token == "up"` special case already handles them.
+
+**Layers gained Move Front/Move Back/Move Up/Move Down** — step/jump reorder for the currently-selected DRAWING layer, distinct from Stamps' own Forward/Backward/Front/Back (which reorder a selected STAMP). "Move" prefix used specifically because bare front/back/up/down are already taken elsewhere (Stamps' order words, tree-nav "up") — same collision-avoidance the Background category already established, not a blanket rule. Turns out `moveStampLayer(id:forward:toExtreme:)` — despite its name — is already fully generic: it only ever looks up a plain `UUID`'s position in `layerOrder` (a mix of `.drawing`/`.stamp` entries — see `LayerEntry.id`, which returns the same thing for either case) and never checks which kind of entry it actually is. So Layers' new commands reuse it as-is on `userSelectedLayerId`, zero new reorder logic needed.
+
+**Layers gained Open Layers/Close Layers** — toggles the REAL on-screen layers palette (`showLayersPanel`), not the voice discovery readout (bare "layers" still just shows that). Mirrors the real toolbar button's own animation (`withAnimation(.easeInOut(duration: 0.25/0.2))`).
+
+**Stamps gained Open Stamps** — mirrors the real draw/stamp-mode toggle button exactly (`isStampMode = true`, clears `selectedStampId`/`showStampMagicMenu`, same as the button's own tap handler). No "Close Stamps" wired up — Eddie only asked for one direction, unlike Layers' explicit open/close pair, so only that one was added rather than guessing he wanted the inverse too.
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 54/54 braces, 289/289 parens; `DrawScreen.swift` 1244/1244 braces, 2842/2842 parens.
+
+**Not yet confirmed on device.** Next step: say "styles" then "last" (or "go up") and confirm it behaves identically to "up"; select a drawing layer, say "move up"/"move front" etc. and confirm it actually reorders in the real layer stack; say "open layers"/"close layers" and confirm the real palette shows/hides; say "open stamps" and confirm it matches tapping the real toolbar button.
+
+---
+
+## Built — full Layers command set: select, delete, hide/show, opacity, duplicate, extract
+
+**Eddie's ask, after a design review pass** (walked through the real `layersPanelView`/`layerChipView` UI together before writing anything, per his own request): fill in the rest of what's manually possible in the real layers palette. Confirmed scope: one-at-a-time selection is fine (no numbered/direct-jump layer addressing needed for now), and hide/show, opacity, and duplicate are all in — plus extract-as-stamp.
+
+**New concept: pure selection, distinct from reorder.** Eddie's phrasing ("next drawing or stamp import go to the top, the bottom, or a layer in the middle") turned out to describe something genuinely different from Move Up/Down/Front/Back (which reorder the selected layer's actual stack position) — this is about changing WHICH layer is current/targeted, without moving or creating anything, same as tapping a chip in the real panel. New commands **Select Up/Select Down/Select Top/Select Bottom**, new helper `selectAdjacentLayer(forward:toExtreme:)` (`DrawScreen.swift`) that mirrors `layerChipView`'s own `onTapGesture` exactly — steps through the FULL unified `layerOrder` stack (drawing layers and stamps together, same as the real chip list), calling `activateStamp(id:)` for a stamp entry or setting `userSelectedLayerId` directly for a drawing entry. Couldn't reuse "Top Layer"/"Bottom Layer" wording for this — those already mean "create a new layer at the extreme," a different action entirely.
+
+**Rest of the real per-chip actions, all acting on `userSelectedLayerId`:**
+- **Delete Layer** — calls the same `deleteLayerEntry(_:)` the real swipe-to-delete/"···" menu already use (fully generic across drawing layers and stamps, always allowed, auto-reassigns selection to a neighbor). Kept as a distinct phrase from Stamps' own bare "Delete" (which deletes the selected STAMP) rather than trying to make one word cover both.
+- **Hide Layer / Show Layer** — direct `hiddenLayerIds` insert/remove, same as the real menu's toggle, but two explicit directional commands instead of one ambiguous toggle (same reasoning as Eraser On/Eraser Off).
+- **Duplicate Layer** — calls the existing `duplicateDrawingLayer(layerId:)` verbatim.
+- **Extract Layer** — calls the existing `extractDrawingLayerAsStamp(layerId:)` verbatim (the real "Extract as Stamp" menu action).
+- **Layer Opaque / Layer Transparent** — new `stepSelectedLayerOpacity(increase:)`, steps the selected layer's own `opacity` field directly (±0.15, clamped 0...1) rather than opening the real `LayerOpacitySheet` — same "step, don't open a manual UI" choice already made for Background's sliders. Needed the "Layer" qualifier since bare "opaque"/"transparent" are already Background's (`bgOpacity`) — a real collision avoided the same way Layers' own Move commands already dodge Stamps' Order words.
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 54/54 braces, 305/305 parens; `DrawScreen.swift` 1260/1260 braces, 2872/2872 parens.
+
+**Not yet confirmed on device.** Next step: with several layers + a stamp present, say "select up"/"select down" repeatedly and confirm it walks through the real stack (including landing on stamps) without moving anything; say "delete layer"/"hide layer"/"duplicate layer"/"extract layer" on a selected layer and confirm each matches what the real "···" menu's equivalent action does; say "layer opaque"/"layer transparent" and confirm only the selected layer's opacity changes, not the background's.
+
+---
+
+## Fixed — "Open Stamps" now opens the real stamp picker, not a mode toggle
+
+**Eddie's catch:** "open stamps should open the stamps pallette. what is your plan with transform, order, delete, and duplicate - dont we first need at least one stamp - and if more, need a stamp hilighted?" The first part was a real bug — "Open Stamps" had been wired to `isStampMode = true` (the draw/stamp *interaction* mode toggle), which isn't the same thing as opening the actual stamp-picker sheet where you choose *which* stamp to place. The second part was already correctly handled — Transform/Order/Delete/Duplicate all guard on `selectedStampId`/`placedStamps.firstIndex` and silently no-op if nothing's selected, same as the real `StampMagicMenu` buttons only existing once a stamp is selected in the first place.
+
+**Root cause of why this wasn't a one-line fix:** the real picker lives inside `StampToolButton` (`StampTools.swift`), and its visibility (`showPicker`) was private `@State` internal to that ~840-line component — nothing outside it, including `DrawScreen`, had any way to open it programmatically. It's also instantiated in two places (`DrawScreen.swift` and `CustomStampViews.swift`/`DoodleStampCreatorView`), so converting `showPicker` itself to a required `@Binding` would have meant touching both call sites and adding new state to each, for a component neither of us fully re-read line by line.
+
+**Fixed with a purely additive hook instead of touching the existing state:** new `var voiceOpenTrigger: Bool = false` on `StampToolButton`, defaulted so the OTHER call site (`CustomStampViews.swift`) needs zero changes. Added one `.onChange(of: voiceOpenTrigger) { showPicker = true }` next to the existing `.sheet(isPresented: $showPicker, ...)` — doesn't touch `showPicker`'s own declaration or any of the picker's internal logic at all. `DrawScreen.swift` gained `voiceOpenStampsTrigger: Bool` (toggled, not set true, so it fires on every repeat) and passes it into its own `StampToolButton(...)` call site. The `"openStamps"` case now just toggles that, replacing the old `isStampMode`/`selectedStampId`/`showStampMagicMenu` logic entirely rather than keeping both. Brace/paren balance verified clean: `StampTools.swift` 491/491 braces, 1323/1323 parens; `DrawScreen.swift` 1260/1260 braces, 2875/2875 parens.
+
+**Not yet confirmed on device.** Next step: say "open stamps" and confirm the real emoji/photo/doodle picker sheet appears (same one the toolbar's stamp button opens), not just a mode switch; confirm the OTHER `StampToolButton` instance (Doodle Stamp Creator, if reachable) still works normally and wasn't affected.
+
+---
+
+## Fixed — Move Up/Down backwards, Hide Layer left a dangling selection, added "Hilite" naming
+
+**Eddie's reports, live while testing:** "move up and move down are backwards... move up moves it down and visa versa." Then, testing with 3 stack entries (drawing layer selected, on top; a stamp; the background underneath): said "hide layer" and got confused about what was still selected. Then, stepping back: "up and down and back and front... all of that has to refer to the selector only or the selector and its content (layer)... any suggestions?" — followed by his own proposed fix: "how about select up or hilite up, hilite down, etc — vs move up or forward or whatever."
+
+**Move Up/Down/Front/Back direction, fixed by trusting the device report over static analysis.** Traced `moveStampLayer`'s `forward` convention back to its origin — the real `StampMagicMenu` buttons (`StampTools.swift`: `arrow.up.square` calls `onMoveLayer(true, false)`, i.e. forward=true) — so on paper the existing forward=true="up" mapping looked correct, matching a pre-existing, presumably-already-working manual button. But Eddie's on-device report says otherwise, and this codebase's own established rule is device truth over code review (the color-revert bug earlier passed static analysis twice and was still wrong). Rather than touch `moveStampLayer` itself — which is also what the ORIGINAL manual stamp-reorder buttons and Stamps' own Forward/Backward/Front/Back drive, none of which were reported broken — the fix is scoped to just the four Layers call sites (`moveLayerFront`/`moveLayerBack`/`moveLayerUp`/`moveLayerDown`), inverting which boolean each one passes. Also inverted `selectAdjacentLayer`'s four call sites (`selectUp`/`selectDown`/`selectTop`/`selectBottom`) the same way, since they were built on the identical up/down assumption and would otherwise now be inconsistent with the just-fixed Move commands.
+
+**Flagging, not fixing:** since Stamps' Forward/Backward/Front/Back share the exact same `moveStampLayer` mechanism and the exact same forward=true="up" assumption, they may have the identical bug — but that's unconfirmed (Eddie only tested Layers), and touching them means second-guessing a pre-existing manual button not reported broken. Left alone pending Eddie actually testing Stamps' order commands.
+
+**Hide Layer was missing selection reassignment.** The real "···" menu's Hide Layer action has a fallback baked in: if the layer being hidden was the selected one, reassign selection to the topmost still-visible drawing layer. Voice's version skipped that entirely, so hiding the selected layer left `userSelectedLayerId` pointing at something now invisible — exactly what looked broken/confusing when Eddie tested it live. Fixed to always reassign (voice can only ever hide whatever's currently selected, unlike the real menu which can target any chip, so the "was it selected" condition the real menu checks is always true here and was simplified away).
+
+**"Hilite" added as the naming fix for the Select-vs-Move confusion**, per Eddie's own suggestion — added `"hilite up"`/`"hilite down"`/`"hilite top"`/`"hilite bottom"` as synonyms for the existing `selectUp`/`selectDown`/`selectTop`/`selectBottom` tokens (both phrasings work), and switched the category readout's display labels from "Select Up" etc. to "Hilite Up" etc., since "Hilite" reads more clearly distinct from "Move" than "Select" did on its own — structurally these were already exactly the right two separate concepts (retarget vs. reorder), they just needed a clearer name for the first one.
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 54/54 braces, 305/305 parens; `DrawScreen.swift` 1262/1262 braces, 2882/2882 parens.
+
+**Not yet confirmed on device.** Next step: say "move up" on a selected layer and confirm it now visibly moves up (not down); say "highlight up"/"highlight down" and confirm the highlighted chip changes without anything moving; hide the selected layer and confirm a different (visible) layer becomes selected instead of nothing; separately, test Stamps' "forward"/"back" to see if they have the same direction issue Layers had.
+
+---
+
+## Fixed — "Hilite" was unreachable, same class of bug as "pencil" -> "pen"
+
+**Eddie's report:** "when i say hilight its being interpretted as 'hilight' instead of 'hilite' as we have it in the list so it doesnt work." SFSpeechRecognizer transcribes speech phonetically to real English words — "hilite" isn't a standard spelling, so saying it (or "hilight") always comes out as "highlight" in the transcript. The dictionary key was spelled "hilite" (the shorthand Eddie originally typed), which could never actually match real speech output — identical root cause to the earlier "pencil" always transcribing as "pen."
+
+**Fixed:** replaced `"hilite up"`/`"hilite down"`/`"hilite top"`/`"hilite bottom"` with the correctly-spelled `"highlight up"`/`"highlight down"`/`"highlight top"`/`"highlight bottom"` (same `selectUp`/`selectDown`/`selectTop`/`selectBottom` tokens), and updated the category readout's display labels from "Hilite Up" etc. to "Highlight Up" etc. to match. Not kept alongside the old spelling as a dead alternative — it could never fire. "Select Up"/"Select Down"/"Select Top"/"Select Bottom" remain as the other working synonym set, unaffected. Brace/paren balance verified clean: `VoiceCommandManager.swift` 54/54 braces, 307/307 parens.
+
+**Not yet confirmed on device.** Next step: say "highlight up"/"highlight down"/"highlight top"/"highlight bottom" and confirm each one now fires correctly.
+
+---
+
+## Built — voice strip options are now tappable
+
+**Eddie's ask:** tapping an option in the voice strip (e.g. "Open Layers" under Layers) should execute it, same as saying it.
+
+**Why this needed a layout change, not just adding `.onTapGesture`:** the options list was a single concatenated `Text` (built with the `+` operator, comma-separated) — deliberately chosen earlier so long lists would wrap across multiple lines like normal text instead of needing a custom flow layout. SwiftUI `Text` concatenation has no way to attach a tap target to just one segment of a combined `Text` — only to the whole thing as one unit — so per-item taps require genuinely separate tappable views instead, which don't wrap the same way.
+
+**Traded multi-line wrapping for horizontal scrolling.** Each option is now its own small pill (`Text` + padding + rounded background, highlighted item gets the yellow tint, others a faint gray), in an `HStack` inside `ScrollView(.horizontal)` — same pattern already used elsewhere in this file for the toolbar row and the pen color row, so it's consistent with how the rest of the app already handles "more items than fit." Matters most for the biggest lists (Pattern's 14 pens, Colors' 24 colors) — those now scroll sideways instead of wrapping to several lines.
+
+**Tapping an item calls `handleVoiceCommand(item.token)` directly** — the exact same dispatch path speech already uses, so a tapped category item (e.g. "Colors" from within Tools) drills in exactly like saying it would, and a tapped leaf command (e.g. "Open Layers") fires exactly like saying it would. No separate tap-handling logic needed for either case — categories vs. leaf commands are already distinguished generically inside `handleVoiceCommand` itself.
+
+Brace/paren balance verified clean: `DrawScreen.swift` 1265/1265 braces, 2891/2891 parens.
+
+**Not yet confirmed on device.** Next step: open a category with several items, tap a leaf command (e.g. a color) and confirm it applies exactly like saying it; tap a sub-category reference (e.g. "Styles" from within Tools) and confirm it drills in the same as speaking it would; check a long list (Colors or Pattern) scrolls smoothly and every item is reachable.
+
+---
+
+## Fixed (again) — the Move/Highlight direction "fix" was itself the bug
+
+**What happened:** the previous entry inverted Move/Select's `forward` boolean off Eddie's first report ("move up moves it down"). Eddie then tested the inverted version with a precise, reproducible setup — 3 layers + background, the frontmost/topmost item selected — and reported: "hilite down" does nothing, "highlight up" moves the highlight down, "same for move."
+
+**Verified by working the exact math, not by guessing again.** With the frontmost item selected (`currentIdx = layerOrder.count - 1`, confirmed from the real canvas `ForEach(layerOrder)` — later array entries draw on top — and the panel showing `layerOrder.reversed()`, so the same index is also topmost in the panel), the INVERTED mapping (`forward: false` for "up") computes: "up" -> `max(currentIdx - 1, 0)` -> actually moves (toward the back) — matches his "up moves it down" report exactly. "down" -> `forward: true` -> `min(currentIdx + 1, count-1)` -> clamped, no-op since already at the max index — matches his "down does nothing" report exactly. Both predictions from the inverted math landed precisely on what he observed, which confirms the inversion was the actual bug, not the original mapping.
+
+**Reverted** `moveLayerFront`/`moveLayerBack`/`moveLayerUp`/`moveLayerDown` and `selectUp`/`selectDown`/`selectTop`/`selectBottom` back to `forward: true` = toward the front/top (the mapping from the very first Layers batch, grounded in the real `StampMagicMenu` button convention). The original vaguer "move up moves it down" report likely wasn't wrong exactly, but wasn't enough to safely act on either — this is why a precise, reproducible repro case (exact starting state + exact behavior in both directions) matters more than a general impression, and why the fix this time was verified against Eddie's own numbers before touching anything, rather than swapping again on faith. Brace/paren balance verified clean: `DrawScreen.swift` 1266/1266 braces, 2895/2895 parens.
+
+**Not yet confirmed on device.** Next step: reproduce Eddie's exact setup (3 layers + background, frontmost item selected) and confirm "highlight up" now does nothing (already at the front) while "highlight down" moves to the next item down; confirm Move Up/Down/Front/Back all behave the same corrected direction.
+
+**Update: Highlight confirmed fixed by Eddie. Move is still backwards** — same direction, same forward=true="up" mapping as Highlight, yet still wrong. Traced `moveStampLayer`'s remove/insert math by hand against several concrete examples (adjacent-swap cases, middle-of-stack cases) and it consistently computed the same result `selectAdjacentLayer`'s simpler lookup does — found no discrepancy through code reading alone, checked `recordLayerOrderChange()` (harmless, just logs history) as the other candidate. Deliberately NOT swapping the boolean a third time on guesswork — asked Eddie for the same kind of precise repro (exact starting arrangement, exact command, exact resulting arrangement) that made the Highlight fix possible, rather than keep guessing. Still open.
+
+---
+
+## Built — scroll highlighted option into view + Layers Show All/Hide All/Hide Others/Show Others
+
+**Eddie's asks:** (1) when a spoken command highlights an option that's scrolled out of view in the voice strip, bring it into view. (2) Layers needs Show All, Hide All, Hide Others, and Show Others.
+
+**Scroll-into-view:** wrapped the options row (already converted to a horizontal `ScrollView` of tappable pills, see the "voice strip options are now tappable" entry above) in a `ScrollViewReader`, tagging each item `.id(item.token)` — tokens are already guaranteed unique (Eddie's own "every item must be unique" rule), so they're safe to use directly as scroll-target ids. `.onChange(of: display.highlightedToken)` and `.onAppear` both call `proxy.scrollTo(token, anchor: .center)`, so a newly-highlighted item scrolls into view whether it just got highlighted by a live command or was already highlighted when the strip first appeared.
+
+**Show All / Hide All / Hide Others / Show Others** — all operate on `hiddenLayerIds` across every `layerOrder` entry (drawing layers AND stamps, same as the set itself already spans both). New shared helper `reassignSelectionIfHidden()` consolidates the "what happens to selection when the selected thing gets hidden" fallback, covering BOTH real behaviors the manual "···" menu already has depending on entry type — a hidden stamp just gets deselected, a hidden drawing layer gets reassigned to the topmost still-visible one — used by `hideAll` and refactored into `hideLayer` (previously only had the drawing-layer half of this logic inline). `hideOthers` explicitly excludes the current selection from what gets hidden, so it can never need the reassignment fallback at all — `showAll`/`showOthers` never hide anything, so they don't need it either.
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 54/54 braces, 312/312 parens; `DrawScreen.swift` 1281/1281 braces, 2913/2913 parens.
+
+**Not yet confirmed on device.** Next step: with several layers/stamps, say "hide all" and confirm the canvas actually goes blank (background still shows) and selection lands somewhere sane (or nowhere, if truly everything's hidden); say "show all" and confirm everything reappears; select something and say "hide others" then "show others" and confirm only the selected one was ever excluded.
+
+---
+
+## Fixed — Stamps' Transform/Order unreachable by voice, "duplicate" hijacked by "up"
+
+**Eddie's report, with a real device log:** "the only one that works with voice is open stamps." The log showed exactly why:
+
+1. Said "transform" (heard clearly, twice, as partials) — no `MATCHED` line ever appears, session eventually hit the 15s max-duration timeout and force-restarted. Same for "order." Root cause: `menuStampsTransform`/`menuStampsOrder` existed as real tokens (reachable by *tapping* the item in the voice strip, since taps call `handleVoiceCommand` directly) but had no `commandWords` entry mapping any spoken phrase to them at all — they were never actually addable by voice, just by tap. Missed when the Stamps tree was first built. Added `"transform": "menuStampsTransform"` and `"order": "menuStampsOrder"`.
+2. Said "duplicate," heard as "dupe" — `MATCHED "up" -> firing "up"` in the log. "Dupe" happens to contain "up" as a literal substring, so once SFSpeechRecognizer collapsed "duplicate" down to "dupe," the tree-navigation "up" command fired instead. Same class of bug as "pencil" -> "pen." Added `"dupe": "duplicate"` as an explicit alias — "dupe" (4 chars) sorts ahead of "up" (2 chars) in the longest-first match order, so it now wins correctly.
+3. Said "delete" — log shows a clean `MATCHED "delete" -> firing "delete"`, so that one's actually working correctly at the matching level. If it didn't visibly do anything, the most likely explanation is no stamp was selected at the time (the guard clause silently no-ops, same as every other Stamps action) — flagged to Eddie to confirm rather than assumed as a separate bug, since nothing in the log points to an actual second issue there.
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 54/54 braces, 318/318 parens.
+
+**Not yet confirmed on device.** Next step: say "transform" and "order" and confirm both now show their sub-lists; say "duplicate" a few times and confirm it reliably fires duplicate, not "up"; select a stamp first, then say "delete" and confirm it's removed; still need real testing on flip/rotate/bigger/smaller/forward/backward/front/back — no log evidence yet either way for those.
+
+---
+
+## Fixed — "delete layer" (and 4 siblings) always fired the wrong, shorter command instead
+
+**Eddie's report:** "delete layer keeps going to the 'Delete' in stamps." Same root cause as the "dupe"/"up" bug just above, but structural rather than a one-off mishearing — genuinely important to understand: `checkForCommand` fires on the FIRST partial transcription that matches ANY registered phrase, and restarts the whole session immediately once it does. SFSpeechRecognizer transcribes word by word, so saying "delete layer" produces an early partial of just `"delete"` before "layer" is ever heard — and since bare `"delete"` (Stamps') is already a registered phrase, it matches and fires right there, restarting the session and permanently cutting off any chance for "layer" to complete the intended phrase. The longest-first sort in `sortedCommandWords` (the mechanism that already protects "pencil" from "pen") only helps when comparing multiple phrases against the SAME already-complete text — it can't help here, because the fuller phrase ("delete layer") never even exists in the transcript yet at the moment the shorter one fires.
+
+**The fix is word order, not vocabulary.** `"delete layer"`, `"hide layer"`, `"show layer"`, `"duplicate layer"`, `"extract layer"` all put the collision-prone verb FIRST — exactly the shape that breaks. Reordered all five to put "layer" first instead: `"layer delete"`, `"layer hide"`, `"layer show"`, `"layer duplicate"`, `"layer extract"` (tokens unchanged — `deleteLayer`/`hideLayer`/etc. — so no `DrawScreen.swift` changes needed, just the phrase text and display labels in `VoiceCommandManager.swift`). Now the first partial is just `"layer"` alone, which matches nothing (no bare "layer" command exists), so nothing fires prematurely — the full two-word phrase gets a real chance to accumulate before any match is checked. This is exactly the same shape "Move Front"/"Move Back"/"Move Up"/"Move Down" already had from the start (by luck, in hindsight) — "move" isn't a bare command anywhere, so those were never at risk. Two of the five (`"delete layer"`, `"duplicate layer"`) were confirmed actually broken via device reports; the other three (`hide`/`show`/`extract` layer) weren't reported broken — nothing bare "hide"/"show"/"extract" exists yet to collide with — but reordered anyway for consistency and to close off the same latent risk before it bites later. Display labels updated to match: "Layer Delete", "Layer Hide", "Layer Show", "Layer Duplicate", "Layer Extract" — same order "Layer Opaque"/"Layer Transparent" already used, so all seven "layer X" commands now read consistently.
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 54/54 braces, 321/321 parens.
+
+**General lesson worth remembering for every future 2-word phrase:** if either word already exists as its own standalone command anywhere in the vocabulary, that word must NOT be first in the new phrase — put it second, so the first partial (containing only the first word) can't prematurely match and cut the utterance short.
+
+**Not yet confirmed on device.** Next step: say "layer delete"/"layer duplicate" a few times each and confirm they now reliably fire the Layers action, not the Stamps one; sanity-check "layer hide"/"layer show"/"layer extract" still work correctly too.
+
+---
+
+## Fixed — Layers commands moved the WRONG entry whenever a stamp was selected (not a direction bug)
+
+**Eddie's exact repro, which cracked it:** "stamp is in layer 3. layer 1 is draw and layer 2 is draw. i move hilite to be in layer 3 (the stamp). i say move up and it moves the drawing layer in 2 to 1." Highlight was already confirmed correct at this point — this was a completely different bug hiding behind the same symptom ("reversed").
+
+**Root cause:** every Layers per-entry command (`moveLayerFront`/`Back`/`Up`/`Down`, `deleteLayer`, `hideLayer`, `showLayer`, `duplicateLayer`, `layerOpaque`/`layerTransparent`) only ever read `userSelectedLayerId`, never `selectedStampId`. That's fine when a drawing layer is selected. But `activateStamp(id:)` (called whenever a stamp gets tapped/selected) *repurposes* `userSelectedLayerId` to point at whichever drawing layer sits directly above that stamp — for "where does the next stroke land," a completely different purpose — or leaves it stale/unchanged if there's no drawing layer directly above (exactly Eddie's case: the stamp was frontmost, nothing above it, so `userSelectedLayerId` was left pointing at whatever it was before — layer 2). So with the stamp selected, "move up" was silently acting on that stale, unrelated drawing layer instead of the stamp — which looks exactly like "the direction is backwards" if you're watching the stamp and something else moves instead. The previous direction-inversion "fix" (since reverted) was chasing a symptom of this bug, not the bug itself.
+
+**Fixed by checking `selectedStampId` first everywhere in this block**, matching the precedence `selectAdjacentLayer` (Highlight) already had right from the start — that's exactly why Highlight never showed this bug and Move did:
+- `moveLayerFront`/`Back`/`Up`/`Down`: now use `selectedStampId ?? userSelectedLayerId`. `moveStampLayer` itself needed no change — already fully generic across entry types.
+- `deleteLayer`: now branches — `deleteLayerEntry(.stamp(id))` if a stamp's selected, `.drawing(id)` otherwise (was hardcoded to `.drawing` regardless, a second latent bug in the same spot).
+- `hideLayer`/`showLayer`: now use `selectedStampId ?? userSelectedLayerId` for which id gets inserted/removed from `hiddenLayerIds`. `reassignSelectionIfHidden()` already handled both cases correctly — it just needed the right id going in.
+- `duplicateLayer`: now branches between `duplicateStamp(id:)` and `duplicateDrawingLayer(layerId:)` — genuinely different functions, not one generic call.
+- `extractLayer`: deliberately left drawing-layer-only ("extract as stamp" is meaningless for something already a stamp) — but now explicitly requires `selectedStampId == nil` rather than just falling back, so a stale `userSelectedLayerId` can't quietly extract the wrong drawing layer while a stamp is actually selected.
+- `stepSelectedLayerOpacity` (Layer Opaque/Transparent): now checks `selectedStampId` first and adjusts `placedStamps[idx].opacity` directly, falling back to `drawingLayers` otherwise — matches the real `LayerOpacitySheet`'s own generic behavior across both entry types.
+
+Brace/paren balance verified clean: `DrawScreen.swift` 1285/1285 braces, 2928/2928 parens.
+
+**Not yet confirmed on device.** Next step: reproduce Eddie's exact setup (stamp frontmost, two drawing layers below) — select the stamp, say "move up"/"move down" and confirm the STAMP moves, not a drawing layer; try "layer delete"/"layer hide"/"layer duplicate"/"layer opaque" with a stamp selected and confirm each acts on the stamp correctly.
+
+---
+
+## Rearchitected — voice matching moved from flat global vocabulary to category-scoped matching (v2)
+
+**Eddie's call, after living with v1 for a while:** "after playing with it for a while i think we have to get rid of the concept of all options having unique names. the category then option from voice makes much more sense... so each spoken word is in a context and that context shows visually. so i know this is a big change but in the end itll be simpler and possibly faster - cause youre always first listing for only the category list - then once in the category, you just have its own option list. so the list youre searching thru will always be relatively small." Follow-up, settling that this applies to literally everything (colors and pens included, not just the words that had actually collided): "make it apply to everything... category first, then option... and youre only searching thru those short lists."
+
+**Why:** every real bug this whole voice-commands arc turned up traced back to the same root cause — v1 checked every utterance against ONE flat dictionary of ~280 globally-unique phrases, and `checkForCommand` fires on the FIRST partial transcription that matches ANY phrase. Any phrase whose first word happened to already be a shorter existing command anywhere else in the app would misfire on that first word alone, before the rest was ever heard ("delete layer" firing Stamps' bare "delete"; "dupe" — SFSpeechRecognizer's mishearing of "duplicate" — containing "up" as a literal substring and firing tree-nav). Working around this required increasingly awkward naming everywhere two categories wanted the same natural word ("Layer Delete", "Layer Opaque", "Move Front/Back" instead of just "Front/Back").
+
+**What changed (`VoiceCommandManager.swift`, full rewrite of the data model + matching engine):**
+- `VoiceCommandManager` now owns "what's currently open" directly — two new `@Published` properties, `currentCategoryKey: String` (defaults to `"menuTools"`) and `highlightedToken: String?`. This used to live entirely in `DrawScreen`'s own `voiceMenuDisplay` state; moved here because the matcher itself now needs to know the current scope to search against.
+- `VoiceMenuItem` gained a `phrases: [String]` field — what you can actually SAY to trigger that item, scoped to wherever it lives in the tree. Previously there was one global `commandWords: [String: String]` dictionary shared by the whole app; that's retired entirely, replaced by phrases living directly on each item.
+- `checkForCommand` no longer searches the whole vocabulary. Each check builds a small `scopedSearchList()`: universal tree-nav ("go up"/"last"), every category name anywhere in the tree (always reachable regardless of current scope — `categoryJumpPhrases`, built generically by scanning for any item whose token is itself a category key, same technique `categoryParent` already used), and the CURRENT category's own items. At most a few dozen phrases at any moment, never the full ~280-word list.
+- A match's handling now branches on three kinds: `.navUp` (pop `currentCategoryKey` to its parent via `categoryParent`, or stay at root), `.categoryJump(key)` (drill in — `currentCategoryKey = key`, clear `highlightedToken`), `.leaf(token)` (fire — set `highlightedToken`, set `lastFiredDisplay`, call `onCommand?(token)`). Only `.leaf` ever reaches `onCommand` — navigation is fully self-contained inside `VoiceCommandManager` now.
+- New `selectItem(token:displayText:)` — the same drill-in/fire logic as a real speech match, exposed so tapping an item in the voice strip goes through the identical shared path (previously taps called `DrawScreen.handleVoiceCommand` directly, which used to also handle navigation; now that navigation logic doesn't live there anymore, taps needed their own entry point into it).
+- **Vocabulary fully bared down in Layers, per Eddie's correction to the first pass of this rewrite** — his exact framing: "the user does get a sense that all are unique, but the protocol is category-option." My first pass had kept several multi-word qualifiers (Layer Delete, Layer Hide, Move Front/Back/Up/Down) that were only needed under v1's cross-category collision risk — under scoping that risk is gone, and Eddie's own example list ("new, bottom, hilight up, highlightdown, front, back, up, down") made clear he wanted those bared too. Reworked: New/Top/Bottom (was New Layer/Top Layer/Bottom Layer), Delete/Hide/Show/Duplicate/Extract/Opaque/Transparent/Open/Close (was Layer Delete/Layer Hide/Layer Show/Layer Duplicate/Layer Extract/Layer Opaque/Layer Transparent/Open Layers/Close Layers), and Front/Back/Up/Down for Move (was Move Front/Move Back/Move Up/Move Down). Two things still kept qualified, both genuine WITHIN-category conflicts that scoping alone can't solve: Highlight Up/Down/Top/Bottom keeps its verb since Move now claims the bare directional words — same word, two different actions, Eddie's own chosen split. And Hide/Show's own bulk siblings got RENAMED instead — "Hide All"→"All Hide", "Show All"→"All Show", "Hide Others"→"Others Hide", "Show Others"→"Others Show" — freeing bare "Hide"/"Show" for the single-item actions; without this rename, saying "hide all" would misfire bare "hide" the instant "hide" alone is heard (checkForCommand fires on the first partial match), same race class as v1's "delete layer"/Stamps "delete" bug, just relocated one level down to within a single category instead of across two.
+- **Universal tree-nav's own bare "up" was dropped** (kept "go up"/"last" only) once Layers' Move Up claimed bare "up" for itself — the same word can't mean two different things in the same scope (go back a category level vs. reorder the selected layer), so nav gave up its shortest form to let Layers have the more natural one.
+- `tokenToCategoryKey` (the old any-token→owning-category reverse lookup) removed entirely — no longer needed, since a category is always already known to be "current" at the moment anything within it is matched.
+
+**`DrawScreen.swift` changes:**
+- Removed `voiceMenuDisplay` state entirely — `voiceStatusStrip` now reads `voiceCommands.currentCategoryKey`/`voiceCommands.highlightedToken` directly.
+- `handleVoiceCommand` lost its tree-nav special case and its categorized-token guard clause — both fully handled inside `VoiceCommandManager` now. What's left is exactly the leaf-action switch statement, unchanged.
+- The mic toggle button resets `voiceCommands.currentCategoryKey = "menuTools"` / `highlightedToken = nil` on start instead of manually constructing a `voiceMenuDisplay` tuple.
+- Voice strip's tapped items now call `voiceCommands.selectItem(token:displayText:)` instead of `handleVoiceCommand` directly.
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 65/65 braces, 328/328 parens (after the Layers re-simplification pass). `DrawScreen.swift` 1278/1278 braces, 2918/2918 parens — no DrawScreen changes needed for the re-simplification since only `display`/`phrases` changed, every token stayed the same.
+
+**Not yet confirmed on device.** This is a full rewrite of the matching engine and every category's vocabulary — needs a real pass through all 6 top-level branches (Colors, Styles incl. Basic/Paint/Pattern, Layers, Stamps incl. Transform/Order, Background, Misc), confirming: (1) saying a bare category word from a DIFFERENT category (e.g. saying "colors" while inside Layers) jumps straight there, (2) "go up"/"last" correctly pop one level from anywhere (bare "up" no longer does — it's Layers' Move Up now), (3) Layers' newly-bared words (Up/Down/Front/Back/Delete/Hide/Show/Duplicate+dupe/Extract/Opaque/Transparent/Open/Close) fire correctly and don't misfire against their own siblings — especially "All Hide"/"All Show"/"Others Hide"/"Others Show" firing correctly rather than the plain Hide/Show catching the first word early, (4) tapping an item in the strip still works identically to saying it.
+
+### PAUSED — voice commands, pending a full re-evaluation (July 28, 2026)
+
+Eddie's call at the end of this session, after the v2 (category-scoped) rewrite above: "lets continue tomorrow. we have to take a hard pause and reevaluate the whole voice thing. i learned a ton about it today." Not a bug to fix — a deliberate stop to rethink the whole approach before writing more code.
+
+**The specific problem that triggered this:** even with v2's scoping, reaching any single command from a cold start requires walking the tree one spoken step at a time with pauses in between ("tools" → pause → "misc" → pause → "undo"). Eddie's real complaint: "the list really does have to be global." He then proposed a middle path — let a combined utterance like "layers up" (category name + option, said together in one breath, no pause) resolve directly to that one action, generated automatically from the existing per-category data rather than hand-listing every category×item combo.
+
+**Where that idea ran into a real, unresolved engineering fork**, laid out for Eddie as a choice (not yet decided): bare category words like "layers" currently fire the instant they're heard (opens that category's list). For "layers up" to also work as one fluid phrase, the engine has to briefly hold off after hearing "layers" alone, to see whether more is coming — it can't know yet whether the user is stopping there or continuing to "up". Three options were presented:
+1. **Add a short debounce (~0.4s) only to bare category words** — combined phrases and in-scope bare words stay instant; only the pure "just browse this category" case gets slightly slower. (Recommended, not yet built.)
+2. **Drop instant bare-category browsing entirely** — every cold-start command must include both category and item; no delay anywhere, but loses "say a category name alone to see what's in it."
+3. **Build nothing extra** — keep both instant with no timing logic; a fast "layers up" said with zero pause will sometimes only catch "layers", requiring the item word to be said again once the list opens (functionally close to today's still-clunky behavior, just automatic instead of deliberate).
+
+**Resolved, same session, no actual pause needed** — Eddie came back within the same conversation (not literally "tomorrow") with a decision: "i think we have to go back to the global unique list tho." Asked first whether reverting was easy or "hell" — answered honestly that it was easy, since the exact pre-rewrite content of both files was still sitting in this session's own context from before the rewrite began, so it could be restored precisely rather than reconstructed from memory. Eddie confirmed: go back to it.
+
+**v1 (flat global unique vocabulary) is restored, exactly as it stood before the v2 rearchitecture attempt.** `VoiceCommandManager.swift` and `DrawScreen.swift` (`voiceMenuDisplay` state, `handleVoiceCommand`'s tree-nav + categorized-token guard, `voiceStatusStrip`, the mic toggle button) are all back to their pre-rewrite content, verified by matching the exact brace/paren counts recorded before the rewrite: `VoiceCommandManager.swift` 54/54 braces, 321/321 parens; `DrawScreen.swift` 1285/1285 braces, 2928/2928 parens. The entire v2 rearchitecture (category-scoped matching, `currentCategoryKey`/`highlightedToken`, `selectItem`, the Layers re-simplification) never shipped — dead end, fully undone, nothing left behind in either file.
+
+**Why the reversal, concretely — the v2 approach's real failure mode surfaced fast in practice:** scoping fixed the collision bugs, but at the cost of forcing every cold-start command through the tree one spoken step at a time with pauses in between ("tools" → pause → "misc" → pause → "undo"). Eddie: "the list really does have to be global." A combined-phrase idea ("layers up" as one utterance) was explored as a middle path but ran into its own unresolved timing trade-off (see the three options above, never decided) — rather than build more machinery to patch v2, Eddie chose to just go back to what already worked, collisions and all, and fix those individually as they come up rather than restructuring the whole matching engine around avoiding them.
+
+**Next step, in progress:** building Eddie a reference document (category title + full list of options in it) so he can review the entire current v1 vocabulary at a glance and confirm every phrase really is globally unique before doing anything else with it. (Doc delivered — `Skadoodle_Voice_Commands.docx`.)
+
+## Built — tap the group title to go up a level (voiceStatusStrip)
+
+Eddie's using the voice strip purely by tapping right now (mic off, voice deprioritized after the v1/v2 back-and-forth above) — noticed the individual option pills were tappable but the category TITLE itself ("Colors", "Tools", etc.) wasn't, so there was no tap equivalent of saying "up" to back out a level. Fixed by making the title row (`DrawScreen.swift`, inside `voiceStatusStrip`'s `voiceMenuDisplay` branch) call `handleVoiceCommand("up")` on tap — reuses the exact same parent-lookup/highlight logic real speech already uses for "up", nothing duplicated. Added a small `chevron.up` next to the title purely as a tap-affordance hint, since bold static text doesn't otherwise read as tappable.
+
+Brace/paren balance verified clean: `DrawScreen.swift` 1287/1287 braces, 2936/2936 parens.
+
+**Not yet confirmed on device.**
+
+## Built — root category (Tools) no longer shows a misleading "up" chevron
+
+Follow-on to the tap-title fix above: Tools is the root of the tree (no parent in `categoryParent`), so tapping its title was a harmless no-op, but it still showed the same up-chevron as every other category, implying there was somewhere to go. Fixed by computing `hasParent = VoiceCommandManager.categoryParent[display.categoryKey] != nil` and only rendering the chevron + wiring the tap when true.
+
+Brace/paren balance verified clean: `DrawScreen.swift` 1289/1289 braces, 2937/2937 parens.
+
+## Built — Layers vocabulary trimmed to the commands Eddie actually reaches for
+
+Eddie's own framing: voice is most useful for Layers, and specifically for the handful of commands you'd use without the palette even open — not the ones requiring you to know where you are in the stack. Requested changes, all within the existing flat/globally-unique v1 model:
+- **Front/Top → draw on top of everything** (`topLayer`), **Back/Bottom → draw on the very bottom** (`bottomLayer`) — new bare-word phrases for the existing "Top Layer"/"Bottom Layer" actions.
+- **One Front / One Back** — new phrases for the existing "move one step" actions (`moveLayerUp`/`moveLayerDown`), distinct from Move Front/Move Back (`moveLayerFront`/`moveLayerBack`), which still jump all the way to the extreme, untouched.
+- **Layer Hide/Show/Delete bared down** to plain "hide"/"show"/"delete".
+
+None of this was a simple find-and-replace — every one of these bare words was already claimed by something else in this flat, globally-unique-phrase model, so each required a real collision resolution, not a guess:
+- **"front"/"back"** were Stamps' Order words (reorder a selected stamp) — renamed to **"stamp front"/"stamp back"**. Eddie's own call once flagged, matching his stated priority (Layers first, Stamps not being used by voice right now). Tap-to-execute is unaffected either way (taps dispatch straight to the token, bypassing this phrase list entirely).
+- **"delete"** was Stamps' bare Delete — renamed to **"delete stamp"** (Eddie specified this rename himself once he saw the front/back pattern).
+- **"hide"/"show"** were NOT previously used bare, but adding them bare would have raced against their own siblings "Hide All"/"Show All"/"Hide Others"/"Show Others" — checkForCommand fires on the first partial match, so saying "hide all" would misfire bare "hide" the instant "hide" alone is heard, before "all" ever arrives (same bug class as the original "delete layer" fix, one word shorter). Resolved the same way that fix did: reordered to lead with the distinguishing word — **"all hide"/"all show"/"others hide"/"others show"**. Not explicitly requested, but required for the bare Hide/Show ask to actually work; flagged to Eddie rather than left undiscovered.
+
+`deleteLayer`/`hideLayer`/`showLayer`/`topLayer`/`bottomLayer`/`moveLayerUp`/`moveLayerDown` tokens are all unchanged — only the spoken phrases (commandWords keys) moved. No DrawScreen.swift changes needed.
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 54/54 braces, 327/327 parens. Checked for duplicate dictionary keys across the whole file — none found.
+
+**Not yet confirmed on device.** `Skadoodle_Voice_Commands.docx` (delivered earlier) is now stale against this vocabulary — regenerate before using it as a reference again.
+
+## Built — button labels synced to match spoken words; voice menu now always visible; Clear added
+
+Three follow-ups from one exchange:
+
+**Display labels now match what you actually say**, per Eddie's explicit correction: "thats how you learn the voice dictionary. the button names should be identical to the voice cmds... otherwise we wouldnt have color names. we'd just have the colors." The Layers/Stamps rename pass above (front/back/delete reassigned) changed the SPOKEN words but left the on-screen labels stale — fixed: Layers' "Top Layer"/"Bottom Layer" → **"Front"/"Back"**, "Layer Delete"/"Layer Hide"/"Layer Show" → **"Delete"/"Hide"/"Show"**, "Hide All"/"Show All"/"Hide Others"/"Show Others" → **"All Hide"/"All Show"/"Others Hide"/"Others Show"** (matching the reordered phrases). Stamps' Order "Front"/"Back" → **"Stamp Front"/"Stamp Back"**, and Stamps' "Delete" → **"Delete Stamp"**.
+
+**The voice menu strip now shows by default, mic or no mic.** Eddie's observed something real using this: tapping through the voice category menu is, in his words, more organized than hunting for the actual stamp/pen buttons in the real UI, which change appearance depending on style/stamp selected — genuinely easier for a first-timer. His call for now: not replacing the real UI, but letting the two coexist "til i figure out what this thing is trying to tell me" (his phrase for what Skadoodle itself seems to want to become). Concretely: `voiceMenuDisplay`'s default changed from `nil` to Tools, so the whole tap-through menu is just always on screen from the moment `DrawScreen` appears, independent of the mic ever being turned on.
+
+**New "Clear" command in Misc** — mirrors the real toolbar Clear button's exact logic (`DrawScreen.swift`, `handleVoiceCommand`'s new `"clear"` case duplicates that button's own action closure verbatim): if only one of background/drawings/stamps exists, clears it directly; if 2+, opens the same real confirmation dialog (`showClearSheet`) requiring an actual tap to confirm — voice doesn't bypass that destructive-action safety net. No-op if the canvas is already empty, matching the real button's disabled state.
+
+Brace/paren balance verified clean: `VoiceCommandManager.swift` 54/54 braces, 329/329 parens. `DrawScreen.swift` 1302/1302 braces, 2950/2950 parens.
+
+**Not yet confirmed on device.** `Skadoodle_Voice_Commands.docx` is now doubly stale (label changes + new Clear command) — regenerate before next use.
 
 ---
 
@@ -1726,6 +2320,7 @@ Investigated and tested extensively. Pen lines and stamp positions are geometric
 - **Drawing stopped working entirely, mid-session, after heavy layer rearranging** — reported once (single-drawing-layer-over-solid-background doodle). No pen, color, or draw/stamp-mode toggle helped; adding a stamp resolved it (the very next stroke after that drew normally). Attempting to undo back to the broken state afterward could not reproduce it — a meaningful clue, since `CanvasSnapshot`/undo only tracks layer/stamp/background data, not view-only state like which layer is "selected" or mid-gesture flags, so the bug is very likely in one of those untracked flags, not the saved doodle data itself. Two leading (unconfirmed) suspects: (1) `isLongPressing` (`DrawScreen.swift`) getting stuck `true` — `DrawingCanvas` has `.allowsHitTesting(!isLongPressing)`, so if that flag were ever stranded true after an interrupted long-press/drag gesture, the entire canvas would stop accepting touches outright, matching "nothing helps, any pen/color/mode"; (2) `userSelectedLayerId`/`explicitLayerSelection` ending up in a state where strokes weren't routing anywhere useful after the layer rearranging. Placing a stamp is consistent with fixing either: it doesn't depend on `isLongPressing` at all (a separate code path, matching "I can still add stamps"), and it also forces `topIsStamp` true on the next stroke, which (per `onBeforeDraw`'s `needsNewLayer` logic) creates and selects a brand-new, guaranteed-valid drawing layer automatically. Not reproducible on demand — no fix attempted. If it recurs, the plan is to add temporary diagnostic logging at the moment it's caught live (same successful approach used for the stamp/timelapse z-order bug earlier this session) rather than guess further from code review alone. Not release-blocking: doesn't corrupt data, has a known workaround (place a stamp), and can't be forced to happen.
 
 ### Deferred (deliberate — discussed, not a gap that was missed)
+- **Lasso-to-stamp tool.** Eddie's idea: a new toolbar icon that gives you a freeform lasso (classic paint-program style) directly on the canvas — draw a loop around any part of the doodle/photo background, lift, and whatever's inside becomes its own independent stamp (rotatable, opacity-adjustable, etc.), reusing the same "grab region → stamp" mechanism the existing background-to-stamp extraction (3-finger gesture / layers palette) already has. Example given: lasso just a person's arm out of a larger figure, then animate/rotate that arm independently. Sized as "decent but not too difficult" by Eddie, since it's mostly wiring a new selection gesture into an extraction pipeline that already exists rather than building extraction from scratch. Explicitly deprioritized by Eddie's own call, mid-conversation: "im asking myself if we really need this right now. perhaps we should see this voice thing all the way thru first." Revisit once voice commands are through proof-of-concept.
 - **Multi-user-per-device private gallery separation.** `SnoodleEntry` has no `userId` field; `SnoodleStore` is one flat array shared by anyone using the device, signed in or not (e.g. three people signing into one shared iPad with three different Apple IDs currently all see one merged private gallery). Agreed fix, not yet built: add `userId: String?` to `SnoodleEntry` (nil-tolerant so old doodles decode fine), have `SnoodleStore.save(_:)` stamp the currently-signed-in user (or nil if signed out), and filter the actual gallery grid/search (`GalleryTab.swift`) and the Daily Doodle picker (`TodayTab.swift`'s `DailyPostPickerSheet`) to `userId == nil || userId == currentUserId` — leaving `SettingsTab.swift`'s storage/count stats and a couple of world-gallery-doodle-to-local-copy lookups (`ProfileView.swift`, `GalleryTab.swift`) reading the full unfiltered list, since those are either genuinely device-wide facts or already-scoped lookups. Deliberately additive, not a replacement: a `nil` userId doodle stays visible to everyone, so households who share one account (or never sign in — common for young kids, who often don't have their own Apple ID at all) keep exactly the pooled experience they have today; separation only starts for whoever individually signs in with their own account. No forced sign-in requirement, no migration needed. Explicitly deprioritized for now — there's a lot to finish on Daily Doodle first; revisit once that's in a good place.
 
 ### Low priority / style
