@@ -447,7 +447,7 @@
 				INFOPLIST_FILE = snoodle/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Skadoodle;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.graphics-design";
-				INFOPLIST_KEY_NSCameraUsageDescription = "Snoodle uses your camera to take a profile photo.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Snoodle uses your camera to take a profile photo, and for live face-tracking features on the drawing canvas.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Snoodle uses your microphone for voice commands while drawing, like changing color or undo.";
 				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Snoodle uses your photo library to choose a profile photo.";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Snoodle uses speech recognition to turn spoken words into drawing commands, entirely to control the app while you draw.";
@@ -488,7 +488,7 @@
 				INFOPLIST_FILE = snoodle/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Skadoodle;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.graphics-design";
-				INFOPLIST_KEY_NSCameraUsageDescription = "Snoodle uses your camera to take a profile photo.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Snoodle uses your camera to take a profile photo, and for live face-tracking features on the drawing canvas.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Snoodle uses your microphone for voice commands while drawing, like changing color or undo.";
 				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Snoodle uses your photo library to choose a profile photo.";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Snoodle uses speech recognition to turn spoken words into drawing commands, entirely to control the app while you draw.";

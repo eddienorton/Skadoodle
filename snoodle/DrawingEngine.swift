@@ -197,6 +197,15 @@ struct CanvasSnapshot {
     var bgBlur: Double = 0.0
     var bgBrightness: Double = 0.0
     var bgSaturation: Double = 1.0
+    // Beats (animated doodle) — without these, undo/redo would restore drawingLayers/stamps
+    // to an earlier point while leaving the Beats bookkeeping (which beat is current, what
+    // Beat 0's stable snapshot was, what each beat's stamp overrides were) pointing at
+    // whatever it last was, silently going out of sync with what's back on screen. Defaults
+    // here match "never used Beats" exactly, so every existing call site that builds a
+    // CanvasSnapshot without mentioning these three still compiles and behaves identically.
+    var beats: [Beat] = []
+    var currentBeatIndex: Int = 0
+    var beat0BaseStamps: [PlacedStamp]? = nil
 }
 
 struct DrawingLine {
@@ -208,6 +217,14 @@ struct DrawingLine {
     var penType: PenType = .pencil
     var colorB: Color = .blue   // second color for dualTone pens
     var timestamp: Date = Date()  // set at stroke commit; used for timelapse chronological ordering
+    // Animated-doodle Beats (see Skadoodle_Animation_Spec.md / CLAUDE.md). nil = today's exact
+    // behavior: visible on every beat, same as any stroke drawn before this feature existed, or
+    // any stroke drawn while Beat 0 is current. A non-nil value means this stroke was drawn
+    // while that beat index was current, and should only appear from that beat onward — see
+    // DrawScreen.swift's resolvedDrawingLayers(forBeat:). Tagged after the fact in
+    // onStrokeCommitted (matched back into drawingLayers by timestamp), not at capture time —
+    // DrawingCanvas's own stroke-capture code in this file is untouched.
+    var createdBeatIndex: Int? = nil
 }
 
 // Holds mutable gesture flags that must be visible synchronously across events
@@ -3394,6 +3411,90 @@ func callSnoodleAI(for image: UIImage) async -> (caption: String, keywords: [Str
     let result = await getAIProvider().generateCaptionAndKeywords(for: image)
     let filtered = result.keywords.filter { !genericKeywords.contains($0.lowercased()) }
     return (result.caption, filtered)
+}
+
+// MARK: - "WHAT IF?" Suggestions (experimental)
+//
+// Reuses the same Gemini key/endpoint/retry pattern as GeminiProvider above
+// rather than introducing OpenAI + a Firebase callable — Skadoodle already
+// ships snoodleGeminiKey client-side and gemini-2.5-flash-lite already takes
+// image input, so this is a same-shape sibling call, not a new vendor.
+// See CLAUDE.md "WHAT IF?" entry for the product rationale.
+func fetchWhatIfSuggestions(for image: UIImage, apiKey: String = snoodleGeminiKey) async -> [String] {
+    guard let imageData = image.jpegData(compressionQuality: 0.6) else { return [] }
+    let base64 = imageData.base64EncodedString()
+    let prompt = #"""
+    You are a creative provocateur inside a casual doodling app. Look at this doodle and suggest exactly four distinctly different, funny, surprising, or interesting directions the artist could take it next.
+    Your job is NOT to finish the artwork. Your job is to make the artist want to keep drawing.
+    Do NOT suggest art styles, rendering techniques, or generic improvements like "add more detail."
+    Instead introduce ideas: characters, situations, jokes, conflicts, transformations, relationships, environments, or tiny story possibilities.
+    Each suggestion should feel meaningfully different from the others. Keep each suggestion under 12 words.
+    Respond with ONLY valid JSON, no markdown, no explanation. Format: {"suggestions": ["...", "...", "...", "..."]}
+    """#
+
+    let body: [String: Any] = [
+        "contents": [[
+            "parts": [
+                ["inline_data": ["mime_type": "image/jpeg", "data": base64]],
+                ["text": prompt]
+            ]
+        ]]
+    ]
+    guard let jsonData = try? JSONSerialization.data(withJSONObject: body) else { return [] }
+
+    let urlString = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=\(apiKey)"
+    guard let url = URL(string: urlString) else { return [] }
+
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = jsonData
+
+    let maxAttempts = 3
+    for attempt in 1...maxAttempts {
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+
+            if status == 200 {
+                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let candidates = json["candidates"] as? [[String: Any]],
+                   let content = candidates.first?["content"] as? [String: Any],
+                   let parts = content["parts"] as? [[String: Any]],
+                   let text = parts.first?["text"] as? String {
+                    let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .replacingOccurrences(of: "```json", with: "")
+                        .replacingOccurrences(of: "```", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let jsonData2 = clean.data(using: .utf8),
+                       let parsed = try? JSONSerialization.jsonObject(with: jsonData2) as? [String: Any],
+                       let suggestions = parsed["suggestions"] as? [String] {
+                        return Array(suggestions.prefix(4))
+                    }
+                    print("⚠️ WhatIf: HTTP 200 but suggestions JSON didn't parse. Body: \(String(data: data, encoding: .utf8) ?? "<none>")")
+                } else {
+                    print("⚠️ WhatIf: HTTP 200 but no candidates (possible safety block). Body: \(String(data: data, encoding: .utf8) ?? "<none>")")
+                }
+                return []
+            } else if status == 429 || status == 500 || status == 503 {
+                print("⚠️ WhatIf transient error \(status), attempt \(attempt)/\(maxAttempts).")
+                if attempt < maxAttempts {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 700_000_000)
+                    continue
+                }
+            } else {
+                print("❌ WhatIf error \(status). Body: \(String(data: data, encoding: .utf8) ?? "<none>")")
+                return []
+            }
+        } catch {
+            print("❌ WhatIf network error, attempt \(attempt)/\(maxAttempts): \(error.localizedDescription)")
+            if attempt < maxAttempts {
+                try? await Task.sleep(nanoseconds: UInt64(attempt) * 700_000_000)
+                continue
+            }
+        }
+    }
+    return []
 }
 
 // MARK: - Palette

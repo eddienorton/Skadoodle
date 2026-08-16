@@ -1353,6 +1353,16 @@ struct DrawScreen: View {
     @State private var isEraser: Bool = false
     // v1 voice commands — experimental, see CLAUDE.md. Exact-word matching only.
     @StateObject private var voiceCommands = VoiceCommandManager()
+    // v1 live face canvas — experimental, "draw live on your own face." Off
+    // by default, same reasoning as voiceCommands: an opt-in toggle rather
+    // than requesting the camera the instant DrawScreen opens. Now paints —
+    // strokes/erasing hit-test into the live mesh and land in its UV space
+    // (see LiveFaceCanvasView/LiveFaceCanvasPaint), not the flat canvas grid,
+    // so ink rides along with the face as it moves. Stamps-on-mesh is a
+    // deliberately separate, later problem — see LiveFaceCanvasPaint.swift's
+    // header for why.
+    @StateObject private var liveFaceCanvas = LiveFaceCanvasTracker()
+    @State private var isLiveFaceCanvasEnabled = false
     /// Currently-showing category readout (nil = none showing). Eddie's model: every
     /// categorized word is either a category title or one of its options — saying either one
     /// shows the SAME thing, that category's name plus its full option list, differing only in
@@ -1435,6 +1445,16 @@ struct DrawScreen: View {
     @State private var isEditingCaption: Bool = false
     @State private var aiFailed: Bool = false
     @FocusState private var captionFocused: Bool
+
+    // "WHAT IF?" experimental state — see CLAUDE.md for the product rationale.
+    // Deliberately NOT persisted (no save/restore) and NOT wired into
+    // handleDone/the result card: this is a standalone provocation loop that
+    // sits alongside normal drawing, per the "don't redesign the drawing
+    // screen" constraint this feature shipped under.
+    @State private var showWhatIfCards: Bool = false
+    @State private var isLoadingWhatIf: Bool = false
+    @State private var whatIfSuggestions: [String] = []
+    @State private var selectedWhatIfIdea: String? = nil
 
     var currentColor: Color { selectedColorIndex < recentColors.count ? recentColors[selectedColorIndex] : .black }
     var canvasColor: Color { selectedCanvasColor }
@@ -2442,9 +2462,17 @@ struct DrawScreen: View {
     /// Build a SkadoodleDocument from current canvas state.
     func currentSkadoodleDocument() -> SkadoodleDocument {
         let bgData = canvasBackgroundImage.flatMap { $0.jpegData(compressionQuality: 0.85) }
+        // While beats are in use, `placedStamps` (live @State) holds whatever beat is
+        // currently on screen — the document's persisted placedStamps field means something
+        // different once beats exist: it's the stamp identity REGISTRY (every stamp's
+        // unchanging identity — emoji/image/etc — for every stamp seen in any beat), not any
+        // one beat's actual contents. Frame 0's own presence/state goes in frame0States
+        // instead. nil registry (never forked) means placedStamps IS already Beat 0 exactly
+        // as before this feature existed — the zero-regression path for ordinary doodles.
+        let persistedStamps = stampRegistry.map { Array($0.values) } ?? placedStamps
         return SkadoodleDocument(
             drawingLayers: drawingLayers,
-            placedStamps: placedStamps,
+            placedStamps: persistedStamps,
             layerOrder: layerOrder,
             hiddenLayerIds: Array(hiddenLayerIds),
             canvasColorRGBA: CodableColor(canvasColor),
@@ -2457,7 +2485,9 @@ struct DrawScreen: View {
             bgSaturation: bgSaturation,
             chapterBreaks: chapterBreaks,
             layerOrderChanges: layerOrderChanges,
-            targetContentDurationSeconds: targetContentDurationSeconds
+            targetContentDurationSeconds: targetContentDurationSeconds,
+            beats: beats,
+            frame0States: frame0States
         )
     }
 
@@ -2542,6 +2572,793 @@ struct DrawScreen: View {
         showStampMagicMenu = false
         pendingInsertAboveStampId = nil
         ensureLayerSelection()
+
+        // Beats — doc.beats is empty for every doodle that was never forked, which is the
+        // overwhelming majority; in that case this is a no-op and placedStamps (just set
+        // above from doc.placedStamps) stays exactly what it's always been. Only when
+        // doc.beats is non-empty does doc.placedStamps mean something different (the stamp
+        // identity registry, not Beat 0's contents) — see currentSkadoodleDocument()'s
+        // comment above for the full explanation.
+        beats = doc.beats
+        currentBeatIndex = 0
+        if doc.beats.isEmpty {
+            stampRegistry = nil
+            frame0States = [:]
+        } else {
+            stampRegistry = Dictionary(uniqueKeysWithValues: doc.placedStamps.map { ($0.id, $0) })
+            frame0States = doc.frame0States
+        }
+    }
+
+    // MARK: - Beats (animated doodle)
+    //
+    // See Skadoodle_Animation_Spec.md for the full design, and Beat's own doc comment
+    // (BeatTween.swift) for why this is the v2 per-frame model, not the original delta/
+    // accumulate one. Summary of the live-editing scheme (distinct from, but built on top
+    // of, BeatTween.swift's SkadoodleDocument.stamps(atBeat:), which resolves a *saved
+    // document's* beats — this section keeps the *live* @State in sync while actively
+    // editing):
+    //
+    //   - stampRegistry == nil  → doodle has never been forked. placedStamps IS Beat 0,
+    //     directly, exactly as before this feature existed. Every function below is a no-op
+    //     in this state, so ordinary doodles are completely unaffected.
+    //   - stampRegistry != nil → placedStamps shows whichever beat is current. stampRegistry
+    //     holds every stamp's unchanging IDENTITY (emoji/image/etc) ever seen in any beat —
+    //     it only ever grows, never shrinks, and is irrelevant to presence. Presence and
+    //     per-beat transform live entirely separately: frame0States for Beat 0, or
+    //     beats[i].stampStates for beat (i+1) — a stamp id present as a key IS present in
+    //     that beat with exactly that transform; absent means simply not shown in that beat.
+    //     No history walking, no inheritance — resolvedStamps(forBeat:) below is a direct
+    //     lookup, and deleting a beat can never affect any other beat's content, because
+    //     nothing is ever anchored to a beat, only referenced by it.
+
+    /// A full presence+transform snapshot of every stamp currently on screen — this literally
+    /// IS a beat's complete membership under the v2 model (not a delta/override), used both
+    /// to capture what a new beat starts as (a duplicate of the current beat, per the spec)
+    /// and to overwrite whichever beat is current with exactly what's on screen before
+    /// switching away from it.
+    private func snapshotCurrentStampStates() -> [UUID: StampBeatState] {
+        var result: [UUID: StampBeatState] = [:]
+        for stamp in placedStamps {
+            result[stamp.id] = StampBeatState(from: stamp)
+        }
+        return result
+    }
+
+    /// Resolves the full stamp array for a given beat index (0 = Beat 0, 1...beats.count =
+    /// beats[index-1]) — direct lookup against that beat's own stampStates dictionary, no
+    /// history walk. Mirrors SkadoodleDocument.stamps(atBeat:) (BeatTween.swift), just
+    /// sourced from live @State instead of a decoded document.
+    private func resolvedStamps(forBeat index: Int) -> [PlacedStamp] {
+        guard let registry = stampRegistry else { return placedStamps }
+        let states = frameStampStates(forBeat: index)
+        return states.compactMap { id, state -> PlacedStamp? in
+            guard let identity = registry[id] else { return nil }
+            return identity.applyingTransform(state)
+        }
+    }
+
+    /// The raw presence+transform dictionary for a given beat index — frame0States for Beat
+    /// 0, beats[index-1].stampStates otherwise. The one place that 0-vs-(index-1) mapping is
+    /// spelled out; every other function goes through this rather than repeating the check.
+    private func frameStampStates(forBeat index: Int) -> [UUID: StampBeatState] {
+        guard index > 0 else { return frame0States }
+        let i = index - 1
+        return beats.indices.contains(i) ? beats[i].stampStates : [:]
+    }
+
+    /// Saves whatever's currently on screen as whichever beat is current's COMPLETE
+    /// membership — not a merge, a full overwrite, since under the v2 model a beat's
+    /// dictionary IS its content. Registers the identity of any stamp not already in
+    /// stampRegistry (first time that id has ever been seen, in any beat) so later lookups
+    /// can always find it; the registry only ever grows. Called from pushUndoSnapshot() —
+    /// i.e. right before any stroke or stamp edit — so it's always up to date. No-op until
+    /// the doodle has been forked into multiple beats (stampRegistry == nil).
+    private func commitCurrentBeat() {
+        guard stampRegistry != nil else { return }
+        for stamp in placedStamps where stampRegistry?[stamp.id] == nil {
+            stampRegistry?[stamp.id] = stamp
+        }
+        let states = snapshotCurrentStampStates()
+        if currentBeatIndex == 0 {
+            frame0States = states
+        } else {
+            let i = currentBeatIndex - 1
+            guard beats.indices.contains(i) else { return }
+            beats[i].stampStates = states
+        }
+    }
+
+    /// Makes `index` the current beat: commits whatever was on screen into the beat being
+    /// left, then updates placedStamps to that beat's resolved state so the canvas actually
+    /// shows it. Safe to call with the already-current index (no-op beyond the commit).
+    private func switchToBeat(_ index: Int) {
+        commitCurrentBeat()
+        currentBeatIndex = index
+        if stampRegistry != nil {
+            placedStamps = resolvedStamps(forBeat: index)
+        }
+    }
+
+    /// Creates a new beat as a duplicate of whatever's on screen right now (per the spec:
+    /// "Creating a new beat duplicates the current beat's full state as the starting
+    /// point... tweaking, not creating"), and makes it current. The first call ever made on
+    /// a given doodle also freezes frame0States and seeds stampRegistry — the fork point
+    /// after which placedStamps stops being synonymous with "Beat 0" and starts meaning
+    /// "whatever beat is current."
+    func addBeat() {
+        pushUndoSnapshot()
+        if stampRegistry == nil {
+            var registry: [UUID: PlacedStamp] = [:]
+            for stamp in placedStamps { registry[stamp.id] = stamp }
+            stampRegistry = registry
+            frame0States = snapshotCurrentStampStates()
+        }
+        let newBeat = Beat(duration: 1.0, stampStates: snapshotCurrentStampStates())
+        beats.append(newBeat)
+        currentBeatIndex = beats.count
+        scheduleAutoSave()
+    }
+
+    /// Deletes one or more beats (never Beat 0 — indices <= 0 are ignored). Under the v2
+    /// per-frame model this is genuinely just removing entries from the array: every
+    /// surviving beat's stampStates dictionary is completely self-contained, so nothing
+    /// needs reassigning or renumbering the way it would have under the old delta model
+    /// (where a stamp's only "introduced at" record could live in exactly the beat being
+    /// deleted). If the currently-active beat is among those deleted, lands on the nearest
+    /// surviving beat and resolves its stamps immediately so the canvas reflects it.
+    func deleteBeats(at indices: Set<Int>) {
+        let toDelete = indices.filter { $0 > 0 && beats.indices.contains($0 - 1) }
+        guard !toDelete.isEmpty else { return }
+        pushUndoSnapshot()
+        for index in toDelete.sorted(by: >) {
+            beats.remove(at: index - 1)
+        }
+        currentBeatIndex = min(currentBeatIndex, beats.count)
+        if stampRegistry != nil {
+            placedStamps = resolvedStamps(forBeat: currentBeatIndex)
+        }
+        scheduleAutoSave()
+    }
+
+    /// Reorders beats 1...beats.count (strip indices, not array indices — subtract 1 for the
+    /// beats array itself). Beat 0 deliberately does not participate: it lives in
+    /// frame0States, not the beats array, so folding it into a reorder would mean either
+    /// synthesizing a throwaway Beat wrapper for it or fabricating a duration for whichever
+    /// beat took its place — solvable, but real added risk for a case Eddie's own example
+    /// doesn't actually need (duplicating Beat 0 via addBeat() and dragging *that* copy
+    /// wherever it's wanted already gets the "zoom back out" effect). Revisit if a real need
+    /// for reordering Beat 0 itself shows up.
+    func moveBeat(from source: Int, to destination: Int) {
+        guard source != destination,
+              source >= 1, beats.indices.contains(source - 1),
+              destination >= 1, destination <= beats.count
+        else { return }
+        pushUndoSnapshot()
+        let sourceArr = source - 1
+        let destArr = destination - 1
+        let moved = beats.remove(at: sourceArr)
+        let insertArr = destArr > sourceArr ? destArr - 1 : destArr
+        beats.insert(moved, at: min(max(insertArr, 0), beats.count))
+        // Whatever beat was current needs to keep pointing at the SAME beat after the
+        // reorder, not just the same strip position — everything strictly between source
+        // and destination shifts by one slot.
+        if currentBeatIndex == source {
+            currentBeatIndex = destination
+        } else if source < destination, currentBeatIndex > source, currentBeatIndex <= destination {
+            currentBeatIndex -= 1
+        } else if source > destination, currentBeatIndex >= destination, currentBeatIndex < source {
+            currentBeatIndex += 1
+        }
+        if stampRegistry != nil {
+            placedStamps = resolvedStamps(forBeat: currentBeatIndex)
+        }
+        scheduleAutoSave()
+    }
+
+    /// Resets the Beats structure back to its pristine, never-forked state: exactly one live
+    /// thumbnail (Beat 0, rendered straight from whatever's on screen — see beatsBar's doc
+    /// comment for why that already works with no data-model support needed). Called wherever
+    /// Clear results in a genuinely empty canvas, so a fresh start actually looks like a fresh
+    /// start rather than leaving stale, permanently-blank beat thumbnails behind.
+    ///
+    /// Root cause this addresses: beatThumbnailView renders by walking the single, document-
+    /// wide layerOrder (not a per-beat one — a known, deliberately deferred limitation, see
+    /// CLAUDE.md's "layerOrder remains globally shared" note). Clearing the canvas empties
+    /// layerOrder, which silently blanks every beat's thumbnail at once, even though each
+    /// beat's own stampStates dictionary is technically still sitting there, now unreachable.
+    /// Rather than leave that orphaned data around, a full Clear lets the whole Beats
+    /// structure go with it.
+    private func resetBeatsIfActive() {
+        guard stampRegistry != nil else { return }
+        beats = []
+        stampRegistry = nil
+        frame0States = [:]
+        currentBeatIndex = 0
+        beatSelectionMode = false
+        selectedBeatIndices = []
+    }
+
+    /// Copies whichever beats are currently selected into beatClipboard, in strip order
+    /// regardless of tap order, then exits selection mode — the subsequent "tap a thumbnail to
+    /// choose where to paste" step needs an ordinary tap-to-switch-beat, not another toggle-
+    /// selection tap, so selection mode can't stay active after Copy. Beat 0 is never part of
+    /// this: selectedBeatIndices can never contain 0 in the first place (beatStrip's tap
+    /// handler ignores taps on index 0 while in selection mode, same as delete), so no special-
+    /// casing is needed here either. Beat is a struct — these are already fully independent
+    /// value copies the moment they're captured, not references to the originals.
+    func copySelectedBeats() {
+        let indices = selectedBeatIndices.sorted()
+        beatClipboard = indices.compactMap { i in beats.indices.contains(i - 1) ? beats[i - 1] : nil }
+        beatSelectionMode = false
+        selectedBeatIndices = []
+    }
+
+    /// Inserts fresh copies of whatever's in beatClipboard immediately after currentBeatIndex,
+    /// preserving their original relative order, and lands on the last pasted beat (matching
+    /// ordinary paste convention — cursor ends up after what was just inserted). No-op if the
+    /// clipboard is empty or the doodle has never been forked, same zero-cost-for-ordinary-
+    /// doodles guarantee used throughout this feature. Each inserted Beat gets a fresh id
+    /// rather than reusing the copied original's — Beat.id isn't load-bearing anywhere today
+    /// (the strip's ForEach is keyed by raw index, not id), but leaving two Beat values with
+    /// the same id sitting in the same array is bad hygiene worth avoiding regardless.
+    func pasteBeats() {
+        guard stampRegistry != nil, !beatClipboard.isEmpty else { return }
+        pushUndoSnapshot()
+        let insertAt = min(max(currentBeatIndex, 0), beats.count)
+        let newBeats = beatClipboard.map { Beat(duration: $0.duration, stampStates: $0.stampStates) }
+        beats.insert(contentsOf: newBeats, at: insertAt)
+        currentBeatIndex = insertAt + newBeats.count
+        if stampRegistry != nil {
+            placedStamps = resolvedStamps(forBeat: currentBeatIndex)
+        }
+        scheduleAutoSave()
+    }
+
+    /// Filters each drawing layer's lines to only those visible as of the given beat: a stroke
+    /// with createdBeatIndex == nil (drawn before Beats existed, or while Beat 0 was current)
+    /// is always visible; a stroke tagged with beat N is hidden before beat N, visible from
+    /// beat N onward. See DrawingLine.createdBeatIndex and the tagging step in
+    /// onStrokeCommitted above. Used by thumbnails/playback; the live editing canvas applies
+    /// the identical filter separately in drawingLayerView(layer:), since that view renders
+    /// straight from drawingLayers rather than calling this function.
+    private func resolvedDrawingLayers(forBeat index: Int) -> [DrawingLayer] {
+        guard stampRegistry != nil else { return drawingLayers }
+        return drawingLayers.map { layer in
+            var filtered = layer
+            filtered.lines = layer.lines.filter { line in
+                guard let created = line.createdBeatIndex else { return true }
+                return created <= index
+            }
+            return filtered
+        }
+    }
+
+    /// Builds and caches the plain, self-contained snapshot BeatPlaybackView (BeatTween.swift)
+    /// needs to play the whole sequence live: one BeatPlaybackFrame per beat (0...beats.count)
+    /// via the same resolvedStamps(forBeat:) already proven by the strip's thumbnails, plus
+    /// each transition's duration. Called from the Play button's action — an ordinary,
+    /// safe-to-mutate-state imperative context — rather than from the .sheet content closure
+    /// that presents BeatPlaybackView, which must stay a pure read of the cached result (see
+    /// the comment on that .sheet call in beatsBar for why). Also commits whatever's
+    /// on screen first, so playing right after editing the current beat reflects the latest
+    /// changes rather than a stale commit.
+    private func startBeatPlayback() {
+        commitCurrentBeat()
+        var frames: [BeatPlaybackFrame] = []
+        var durations: [Double] = []
+        for i in 0...beats.count {
+            frames.append(BeatPlaybackFrame(stamps: resolvedStamps(forBeat: i)))
+            if i > 0 { durations.append(beats[i - 1].duration) }
+        }
+        beatPlaybackFramesCache = frames
+        beatPlaybackDurationsCache = durations
+        // Starts from whichever beat is currently selected, not always Beat 0 — Eddie: "if you
+        // tap a frame it should show that frame and play from there." beatPlaybackOverlay reads
+        // currentBeatIndex as BeatPlaybackView's startBeat at construction time.
+        playbackHighlightBeat = currentBeatIndex
+        playbackGeneration += 1
+        showBeatPlayback = true
+    }
+
+    /// Jumps playback to start from `index` and keeps playing — called when a beat thumbnail
+    /// is tapped WHILE playback is already running (see beatStrip). Eddie: "if you tap a frame
+    /// it should show that frame and play from there," extended to work mid-playback too, not
+    /// just from a stopped state, per his separate ask that the strip feel fluid to interact
+    /// with during play. Deliberately does NOT go through switchToBeat(_:) — that mutates
+    /// placedStamps/commits the current beat, which is an editing operation; the live canvas is
+    /// fully non-interactive and hidden under the playback overlay right now, so there's
+    /// nothing on it that needs committing. Bumping playbackGeneration is what actually
+    /// restarts BeatPlaybackView cleanly from the new beat — see its own comment.
+    private func retargetPlayback(to index: Int) {
+        guard showBeatPlayback else { switchToBeat(index); return }
+        currentBeatIndex = index
+        playbackHighlightBeat = index
+        playbackGeneration += 1
+    }
+
+    /// Live (not baked-image) thumbnail for one beat. First version of this baked a static
+    /// UIImage per beat via renderCanvasWithStamps, refreshed only at explicit checkpoints
+    /// (switch/add/load) — which is exactly why thumbnails looked out of sync with live
+    /// drawing/dragging and with undo. Layers panel chips never had that problem because
+    /// drawingLayerCanvas(lines:chipW:chipH:) (above) is a real SwiftUI Canvas bound directly
+    /// to @State — it redraws itself automatically on every change, no manual regeneration
+    /// call needed anywhere. This mirrors that same approach: composes the full canvas at
+    /// real size (stamp.position is stored in full-canvas coordinates, so this must happen
+    /// at real size, not the small chip size, or stamps land outside the tiny frame — the
+    /// exact bug the old baked-image version had), then scales the whole composed view down
+    /// as a single unit via .scaleEffect, same idea as drawingLayerCanvas's own coordinate
+    /// scale trick. Deliberately skips background-image compositing, same simplification
+    /// drawingLayerCanvas already makes for Layers chips — a small preview doesn't need it.
+    @ViewBuilder
+    func beatThumbnailView(forBeat index: Int, chipW: CGFloat, chipH: CGFloat) -> some View {
+        let cw = max(canvasSize.width, 1)
+        let ch = max(canvasSize.height, 1)
+        let scale = min(chipW / cw, chipH / ch)
+        // For the beat currently being edited, read placedStamps directly rather than going
+        // through resolvedStamps(forBeat:)'s stored-dictionary lookup. That dictionary is only
+        // refreshed at specific commit checkpoints (pushUndoSnapshot at the START of a
+        // drag/resize/rotate gesture, switchToBeat, or Play) — never continuously as
+        // placedStamps itself changes live mid-gesture. placedStamps IS the live, always-
+        // current truth for whichever beat is active, so reading it directly here is what
+        // makes THIS beat's own thumbnail track a live edit in real time instead of lagging
+        // until some unrelated action forces a commit. (Deliberately not changed inside
+        // resolvedStamps(forBeat:) itself — switchToBeat(_:) calls it AFTER already updating
+        // currentBeatIndex, specifically to compute placedStamps' new value; shortcutting
+        // there too would make it return the stale pre-switch placedStamps instead.)
+        let stamps = index == currentBeatIndex ? placedStamps : resolvedStamps(forBeat: index)
+        let layers = resolvedDrawingLayers(forBeat: index)
+
+        ZStack {
+            selectedCanvasColor
+            ForEach(layerOrder) { entry in
+                switch entry {
+                case .drawing(let layerId):
+                    if let layer = layers.first(where: { $0.id == layerId }) {
+                        Canvas { context, _ in
+                            for line in layer.lines {
+                                renderLine(line, in: &context, canvasColor: selectedCanvasColor)
+                            }
+                        }
+                        .opacity(layer.opacity)
+                    }
+                case .stamp(let stampId):
+                    if let stamp = stamps.first(where: { $0.id == stampId }) {
+                        beatThumbnailStampView(stamp)
+                    }
+                }
+            }
+        }
+        .frame(width: cw, height: ch)
+        .scaleEffect(scale, anchor: .topLeading)
+        .frame(width: chipW, height: chipH, alignment: .topLeading)
+        .clipped()
+    }
+
+    /// One stamp within a live beat thumbnail — mirrors the stamp-rendering block inside
+    /// renderCanvasWithStamps (StampTools.swift), simplified for a small preview: skips
+    /// shadow rendering and exact multiline text alignment, keeps position/rotation/flip/
+    /// opacity (the properties Beats actually animates) faithful.
+    @ViewBuilder
+    private func beatThumbnailStampView(_ stamp: PlacedStamp) -> some View {
+        Group {
+            if let img = stamp.inlineImage {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: stamp.displayWidth, height: stamp.displayHeight)
+            } else if let customId = stamp.customImageId,
+                      let customStamp = CustomStampManager.shared.stamps.first(where: { $0.id == customId }),
+                      let img = customStamp.image {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: stamp.displayWidth, height: stamp.displayHeight)
+            } else if let text = stamp.stampText {
+                Text(text)
+                    .font(renderFontFor(stamp: stamp))
+                    .foregroundColor(stamp.textColor)
+                    .frame(width: stamp.displayWidth, height: stamp.displayHeight)
+            } else {
+                Text(stamp.emoji)
+                    .font(.system(size: stamp.size))
+            }
+        }
+        .scaleEffect(x: stamp.flipX ? -1 : 1, y: stamp.flipY ? -1 : 1)
+        .rotationEffect(.degrees(stamp.rotation))
+        .opacity(stamp.opacity)
+        .position(stamp.position)
+    }
+
+    /// 0...1 highlight weight for beat `index`'s strip thumbnail. Deliberately an ordinary
+    /// function, not @ViewBuilder — this returns a Double, not a View, and an earlier bug in
+    /// this file (see CLAUDE.md) came from exactly this mistake: a @ViewBuilder function
+    /// intercepts every if/else *statement* in its body, even ones that only compute a plain
+    /// value. Purely discrete (0.0 or 1.0) either way — the crossfade look during playback
+    /// comes from SwiftUI animating the transition between two discrete values (see
+    /// playbackHighlightBeat's own comment and beatPlaybackOverlay's onTransitionStart), not
+    /// from this function computing intermediate values itself.
+    private func beatHighlightAmount(forBeat index: Int) -> Double {
+        let highlighted = showBeatPlayback ? playbackHighlightBeat : currentBeatIndex
+        return index == highlighted ? 1.0 : 0.0
+    }
+
+    /// Stops playback and hands control back to editing, same effect as tapping the canvas
+    /// mid-tween (BeatPlaybackView.stopAndHandOffToEditing()) or hitting Done — but callable
+    /// from anywhere in DrawScreen, for the toolbar-tap-during-playback behavior below. Eddie:
+    /// "have selecting any controls invisibly switch to edit mode?" Reuses playbackHighlightBeat
+    /// (already tracked for the strip highlight) as "which beat to land on" rather than
+    /// plumbing a second stop-request binding into BeatPlaybackView for pixel-exact
+    /// nearest-beat snapping — close enough for "I tapped a tool, get me into edit mode," which
+    /// isn't primarily a precision gesture the way the canvas tap is. No-op if playback isn't
+    /// running, so it's safe to call unconditionally from a tap that might land during normal
+    /// editing too.
+    private func stopPlaybackForToolInteraction() {
+        guard showBeatPlayback else { return }
+        switchToBeat(playbackHighlightBeat)
+        showBeatPlayback = false
+    }
+
+    /// Horizontal "Beats" strip — a thumbnail per beat (Beat 0 first, then each entry in
+    /// `beats`), tap to make that beat current, "+" to add a new one, drag a thumb (index >= 1
+    /// — Beat 0 stays fixed at position 0) to reorder. Multi-select for deletion is entered via
+    /// an explicit button in beatsBar, not a long-press here — see that button's own comment
+    /// for why a long-press gesture and drag-to-reorder can't coexist on the same thumbnail.
+    /// Deliberately NOT a scrubber/timeline (see spec §9) — a flat set of numbered, discrete
+    /// states, same interaction shape as tapping a chip in the Layers panel. Always visible
+    /// now — see beatsBar below for why there's no more "hidden until forked" branch.
+    var beatStrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(0...beats.count, id: \.self) { i in
+                        // Continuous 0...1 instead of a plain isCurrent bool — while playback
+                        // is running this crossfades between the two beats straddling the
+                        // current transition, in sync with the same progress value driving the
+                        // on-canvas tween (Eddie: "get the currently selected frame in synch
+                        // with the playback"). Outside playback it's just 0 or 1, so every
+                        // visual below still lands on the exact same endpoints as before.
+                        let highlightAmount = beatHighlightAmount(forBeat: i)
+                        let isSelected = selectedBeatIndices.contains(i)
+                        Button(action: {
+                            if beatSelectionMode {
+                                guard i >= 1 else { return }
+                                if isSelected { selectedBeatIndices.remove(i) } else { selectedBeatIndices.insert(i) }
+                            } else if showBeatPlayback {
+                                // Tapping a thumb while playing retargets playback to start
+                                // from there instead of switching into editing — see
+                                // retargetPlayback(to:)'s own comment.
+                                retargetPlayback(to: i)
+                            } else {
+                                switchToBeat(i)
+                            }
+                        }) {
+                            VStack(spacing: 4) {
+                                ZStack {
+                                    beatThumbnailView(forBeat: i, chipW: 46, chipH: 46)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        .overlay(
+                                            ZStack {
+                                                RoundedRectangle(cornerRadius: 8)
+                                                    .stroke(Color.gray.opacity(0.3 * (1 - highlightAmount)), lineWidth: 1)
+                                                RoundedRectangle(cornerRadius: 8)
+                                                    .stroke(Color.blue.opacity(highlightAmount), lineWidth: 1 + 2.5 * highlightAmount)
+                                            }
+                                        )
+                                    if isSelected {
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .fill(Color.red.opacity(0.35))
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 18))
+                                            .foregroundColor(.white)
+                                            .shadow(radius: 1)
+                                    }
+                                }
+                                .frame(width: 46, height: 46)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .fill(Color.blue.opacity(0.18 * highlightAmount))
+                                        .padding(-5)
+                                )
+                                .scaleEffect(1.0 + 0.08 * highlightAmount)
+                                Text("\(i + 1)")
+                                    .font(highlightAmount > 0.5 ? .caption.bold() : .caption2)
+                                    .foregroundColor(highlightAmount > 0.5 ? .blue : .gray)
+                            }
+                            // Scoped to exactly this thumbnail's own highlightAmount-driven
+                            // modifiers (stroke, background halo, scale) — deliberately NOT a
+                            // withAnimation(...) wrapped around the playbackHighlightBeat
+                            // mutation itself (see onTransitionStart's own comment in
+                            // beatPlaybackOverlay for the real bug that caused: a
+                            // withAnimation at that higher, DrawScreen-owned state swept the
+                            // canvas's own independent stamp-opacity tween into the same
+                            // transaction). This .animation(value:) can only ever affect this
+                            // one VStack's modifiers, never anything outside it.
+                            .animation(.easeInOut(duration: 0.3), value: highlightAmount)
+                        }
+                        .id(i)
+                        .zIndex(draggingBeatIndex == i ? 1 : 0)
+                        .offset(x: draggingBeatIndex == i ? dragOffsetX : 0)
+                        .scaleEffect(draggingBeatIndex == i ? 1.15 : 1.0)
+                        .shadow(color: draggingBeatIndex == i ? .black.opacity(0.3) : .clear, radius: 4)
+                        // .highPriorityGesture, not .gesture — a plain child DragGesture tends to
+                        // lose the arbitration race against ScrollView(.horizontal)'s own built-in
+                        // pan recognizer on the same axis, which is exactly why the earlier
+                        // onDrag/onDrop attempt never reliably lifted (see CLAUDE.md). Forcing
+                        // priority here means a real drag on a thumbnail always wins; the tradeoff
+                        // is that starting a scroll-swipe gesture ON a thumbnail (not the gaps
+                        // between them) now reorders instead of scrolling. minimumDistance: 20
+                        // keeps that from firing on a light touch or an ordinary tap.
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 20)
+                                .onChanged { value in
+                                    // showBeatPlayback: .disabled() on beatsBar (see its own
+                                    // comment) doesn't reach a raw DragGesture, so this needs
+                                    // its own explicit guard.
+                                    guard !beatSelectionMode, !showBeatPlayback, i >= 1 else { return }
+                                    draggingBeatIndex = i
+                                    dragOffsetX = value.translation.width
+                                }
+                                .onEnded { value in
+                                    guard !beatSelectionMode, !showBeatPlayback, i >= 1 else { return }
+                                    let stride: CGFloat = 56 // 46pt chip + 10pt HStack spacing
+                                    let shift = Int((value.translation.width / stride).rounded())
+                                    let target = min(max(i + shift, 1), beats.count)
+                                    if target != i {
+                                        moveBeat(from: i, to: target)
+                                    }
+                                    draggingBeatIndex = nil
+                                    dragOffsetX = 0
+                                }
+                        )
+                    }
+                    if !beatSelectionMode {
+                        Button(action: addBeat) {
+                            VStack(spacing: 4) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(Color(white: 0.95))
+                                        .frame(width: 46, height: 46)
+                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.gray.opacity(0.3), lineWidth: 1))
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundColor(.gray)
+                                }
+                                Text("New")
+                                    .font(.caption2)
+                                    .foregroundColor(.gray)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+            }
+            .onChange(of: currentBeatIndex) { _, newValue in
+                guard !beatSelectionMode else { return }
+                withAnimation { proxy.scrollTo(newValue, anchor: .center) }
+            }
+            // currentBeatIndex is frozen for the whole duration of playback (it only updates
+            // once, in onStop, when playback hands back to editing) — so the handler above
+            // never fires while the highlight above is sweeping across the strip via
+            // playbackHighlightBeat. Eddie: "dont forget when selecting a frame to autoscroll
+            // so its in view" — that applies just as much to the highlight moving under
+            // playback as it does to an explicit tap. Fires once per beat transition (same
+            // cadence as playbackHighlightBeat itself — see its own comment on why this isn't
+            // driven by per-tick progress), so the strip keeps pace roughly one thumb at a time.
+            .onChange(of: playbackHighlightBeat) { _, newValue in
+                guard showBeatPlayback else { return }
+                withAnimation { proxy.scrollTo(newValue, anchor: .center) }
+            }
+            // Playback now starts from whichever beat is current (see startBeatPlayback), not
+            // always Beat 0 — so if the user was scrolled elsewhere in the strip when they hit
+            // Play, jump to wherever it's actually starting from. playbackHighlightBeat is set
+            // to currentBeatIndex right before this fires, but the onChange above won't fire on
+            // its own if it was already equal to that value, so this covers that case.
+            .onChange(of: showBeatPlayback) { _, isPlaying in
+                guard isPlaying else { return }
+                withAnimation { proxy.scrollTo(playbackHighlightBeat, anchor: .center) }
+            }
+        }
+    }
+
+    /// Always-visible "Beats" bar. There's no more "hidden until forked" pill/branch — Eddie's
+    /// own framing was "assume the frames will always be visible... start it visible so its
+    /// just the background before youve done anything, then you draw and theres just the one
+    /// thumb til u hit plus." That required no data-model change at all: beatThumbnailView /
+    /// resolvedStamps(forBeat:) / resolvedDrawingLayers(forBeat:) already fall back to the live
+    /// canvas directly whenever stampRegistry == nil (see their own doc comments) — Beat 0's
+    /// thumbnail has always been able to render correctly pre-fork, it just wasn't being shown.
+    /// This was purely a UI change: always render the strip, starting at its natural 1 thumb
+    /// (0...beats.count with beats.count == 0), so hitting "+" for the first time grows the
+    /// strip from 1 thumb to 2 instead of making the whole strip appear out of nowhere.
+    var beatsBar: some View {
+        Group {
+            if beatSelectionMode {
+                HStack(spacing: 4) {
+                    Button("Cancel") {
+                        beatSelectionMode = false
+                        selectedBeatIndices = []
+                    }
+                    .font(.subheadline)
+                    .padding(.leading, 12)
+
+                    beatStrip
+
+                    // Copy captures the selection into beatClipboard and exits selection mode
+                    // (see copySelectedBeats()'s own comment for why it can't stay active —
+                    // the next step, tapping a thumbnail to choose a paste target, needs an
+                    // ordinary switch-to-that-beat tap, not another toggle-selection tap).
+                    Button {
+                        copySelectedBeats()
+                    } label: {
+                        Image(systemName: "doc.on.doc.fill")
+                            .font(.system(size: 22))
+                            .foregroundColor(selectedBeatIndices.isEmpty ? .gray.opacity(0.4) : .blue)
+                    }
+                    .disabled(selectedBeatIndices.isEmpty)
+
+                    Button {
+                        deleteBeats(at: selectedBeatIndices)
+                        beatSelectionMode = false
+                        selectedBeatIndices = []
+                    } label: {
+                        Image(systemName: "trash.circle.fill")
+                            .font(.system(size: 26))
+                            .foregroundColor(selectedBeatIndices.isEmpty ? .gray.opacity(0.4) : .red)
+                    }
+                    .disabled(selectedBeatIndices.isEmpty)
+                    .padding(.trailing, 12)
+                }
+            } else {
+                HStack(spacing: 4) {
+                    // Sole playback control now — the floating popup on the canvas is gone
+                    // (see BeatPlaybackView's own comment). Toggles to a Stop icon while
+                    // playing; tapping it then calls the same stopPlaybackForToolInteraction()
+                    // any other toolbar control uses, snapping the canvas to the nearest real
+                    // beat. Deliberately NOT gated by the group-wide playback disable below —
+                    // this is the one beatsBar control that must stay tappable during playback.
+                    Button(action: {
+                        if showBeatPlayback {
+                            stopPlaybackForToolInteraction()
+                        } else {
+                            startBeatPlayback()
+                        }
+                    }) {
+                        Image(systemName: showBeatPlayback ? "stop.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 26))
+                            .foregroundColor(.blue)
+                    }
+                    .padding(.leading, 12)
+                    .disabled(beats.isEmpty)
+                    .opacity(beats.isEmpty ? 0.3 : 1)
+
+                    // Pastes right after whichever beat is current — see pasteBeats()'s own
+                    // comment. Disabled whenever the clipboard is empty, same enablement
+                    // pattern as every other beat-strip action — plus during playback, since
+                    // pasting frames into a sequence that's actively animating doesn't make
+                    // sense (also disabled: Select, below — same reasoning). Play itself and
+                    // beatStrip's own thumbnails are deliberately NOT part of this playback
+                    // gating; see their own comments for why.
+                    Button {
+                        pasteBeats()
+                    } label: {
+                        Image(systemName: "doc.on.clipboard.fill")
+                            .font(.system(size: 20))
+                            .foregroundColor(beatClipboard.isEmpty ? .gray.opacity(0.4) : .blue)
+                    }
+                    .disabled(beatClipboard.isEmpty || showBeatPlayback)
+
+                    beatStrip
+
+                    // Explicit toggle into selection mode, replacing an earlier long-press
+                    // gesture that turned out to conflict with beatStrip's drag-to-reorder —
+                    // .onDrag has its own built-in long-press-to-lift behavior, and having a
+                    // second, separate LongPressGesture on the same thumbnail meant the two
+                    // fought over the same touch, breaking both (Eddie: "how do you delete
+                    // one frame and the drag doesnt seem to work" — both symptoms, same root
+                    // cause). A plain tap on a dedicated button has no such ambiguity.
+                    // Disabled during playback along with Paste, above — entering multi-select
+                    // while a sequence is actively playing isn't a meaningful combination, and
+                    // in practice this button being disabled is also what keeps the
+                    // Cancel/Copy/Trash row (beatSelectionMode's other branch, above) entirely
+                    // unreachable during playback without needing its own separate gating.
+                    Button {
+                        beatSelectionMode = true
+                    } label: {
+                        Image(systemName: "checkmark.circle")
+                            .font(.system(size: 22))
+                            .foregroundColor(beats.isEmpty ? .gray.opacity(0.4) : .gray)
+                    }
+                    .disabled(beats.isEmpty || showBeatPlayback)
+                    .padding(.trailing, 12)
+                }
+            }
+        }
+        // No more group-wide .disabled(showBeatPlayback) here — that used to block Play itself
+        // and every beatStrip thumbnail along with everything else, which is exactly backwards
+        // from what Eddie asked for: "get rid of the play buttons popup and just use the play
+        // button in the frame row area... if you tap a frame it should show that frame and
+        // play from there." Play/Stop and the thumbnails need to stay live during playback now;
+        // Paste and Select are gated individually above instead.
+    }
+
+    /// Live playback, rendered directly on top of the real canvas rather than as a .sheet —
+    /// inserted as the last sibling inside the same GeometryReader the real canvas content
+    /// renders in (see body), so it lands in exactly the same position/size with no modal
+    /// transition. This is the whole point of moving off .sheet: Eddie's framing was that a
+    /// separate screen for playback creates a "subtle but strong" break in feel, even though
+    /// BeatPlaybackView's content was already built to visually mirror the canvas.
+    ///
+    /// Deliberately reads only the cached beatPlaybackFrames/beatPlaybackDurations (populated
+    /// by startBeatPlayback() in the Play button's own action) rather than computing them
+    /// here — computing them here would call resolvedStamps(forBeat:) by way of
+    /// commitCurrentBeat(), which mutates @State, from inside a view-building context.
+    ///
+    /// onStop is the one deliberate seam between playback and editing: BeatPlaybackView
+    /// reports back which beat is nearest to wherever it stopped, and this hands off to the
+    /// exact same switchToBeat(_:) every beat-tap already uses — so a tap-to-stop mid-tween
+    /// snaps the live editable canvas to its nearest real keyframe, matching Eddie's own
+    /// framing exactly ("if you just stop it by tapping... anything tweened will jump to its
+    /// keyframe position").
+    @ViewBuilder
+    var beatPlaybackOverlay: some View {
+        if showBeatPlayback {
+            BeatPlaybackView(
+                frames: beatPlaybackFramesCache,
+                transitionDurations: beatPlaybackDurationsCache,
+                drawingLayers: drawingLayers,
+                layerOrder: layerOrder,
+                canvasSize: canvasSize,
+                canvasColor: selectedCanvasColor,
+                backgroundImage: canvasBackgroundImage,
+                backgroundOffset: backgroundOffset,
+                hiddenLayerIds: hiddenLayerIds,
+                bgOpacity: bgOpacity,
+                bgBlur: bgBlur,
+                bgBrightness: bgBrightness,
+                bgSaturation: bgSaturation,
+                onStop: { nearestBeat in
+                    switchToBeat(nearestBeat)
+                    showBeatPlayback = false
+                },
+                // Called once per beat transition (not per tick) — see playbackHighlightBeat's
+                // own comment for why this replaced an earlier, laggier @Binding approach.
+                // Deliberately a PLAIN assignment, not wrapped in withAnimation — an earlier
+                // version of this line did wrap it, and Eddie found a real, confirmed bug from
+                // it on device: a stamp being moved/rotated across many beats (opacity never
+                // touched) visibly faded in and out during playback. Root cause: withAnimation
+                // at a @State mutation doesn't just animate that one value — it establishes an
+                // animation transaction for the WHOLE re-render it triggers. Since
+                // playbackHighlightBeat lives on DrawScreen, mutating it under withAnimation
+                // swept DrawScreen's entire re-rendered subtree into that transaction —
+                // including BeatPlaybackView's own independently, continuously-changing stamp
+                // opacity (driven by its own 30fps tick, nothing to do with the strip) — and
+                // that unrelated opacity change got animated along with it. The crossfade
+                // itself now comes from a narrowly-scoped `.animation(value:)` attached
+                // directly to the strip thumbnails in beatStrip below, which only ever affects
+                // that one view's own modifiers — it cannot leak into the canvas the way a
+                // broad withAnimation(...) { ... } at the mutation site can.
+                onTransitionStart: { targetBeat, _ in
+                    playbackHighlightBeat = targetBeat
+                },
+                // Where THIS instance of BeatPlaybackView starts its tween from — read once,
+                // at construction time, via BeatPlaybackView's custom init. currentBeatIndex
+                // can keep changing after that (retargetPlayback(to:) updates it whenever a
+                // thumbnail is tapped mid-playback) without affecting an already-running
+                // instance; .id(playbackGeneration) below is what forces a brand new instance
+                // (and therefore a fresh read of startBeat) to actually pick up a retarget.
+                startBeat: currentBeatIndex
+            )
+            // Forces a full teardown/rebuild of BeatPlaybackView — including a fresh init, so
+            // its private transitionIndex/timer restart cleanly — every time playback (re)starts
+            // from a specific beat. Without this, retargetPlayback(to:) changing currentBeatIndex
+            // while showBeatPlayback stays continuously true would just update this same live
+            // instance's `let startBeat` property, which SwiftUI does NOT re-seed @State from
+            // (that only happens once, at init). Bumped in both startBeatPlayback() and
+            // retargetPlayback(to:).
+            .id(playbackGeneration)
+        }
     }
 
     func pushUndoSnapshot() {
@@ -2550,6 +3367,12 @@ struct DrawScreen: View {
             backgroundImage: canvasBackgroundImage, backgroundOffset: backgroundOffset,
             bgOpacity: bgOpacity, bgBlur: bgBlur, bgBrightness: bgBrightness, bgSaturation: bgSaturation))
         redoStack = []
+        // Fold whatever's currently on screen into the beat it belongs to, so a stamp
+        // dragged/rotated/resized while a non-zero beat is current isn't lost the next time
+        // the beat strip switches away or the doodle saves. No-op (and free) for every
+        // ordinary doodle that's never been forked into multiple beats — see
+        // commitCurrentBeat() near currentSkadoodleDocument().
+        commitCurrentBeat()
     }
 
     /// v1 voice command dispatch — experimental, see CLAUDE.md. Deliberately mirrors each
@@ -3536,6 +4359,57 @@ struct DrawScreen: View {
     @AppStorage("lastCustomStampId") private var lastCustomStampIdString: String = ""
     @AppStorage("isCustomStampMode") private var isCustomStampMode: Bool = false
     @State private var placedStamps: [PlacedStamp] = []
+    // Beats (animated doodle) — see Skadoodle_Animation_Spec.md and Beat's own doc comment
+    // (BeatTween.swift) for the full v2 per-frame model. stampRegistry stays nil for every
+    // ordinary doodle (zero cost, zero UI difference) until the first "+" is tapped, at which
+    // point it starts tracking every stamp's identity ever seen in any beat, and
+    // frame0States freezes Beat 0's own explicit presence/state — together these free
+    // placedStamps to be repurposed as "whatever beat is currently on screen." See
+    // commitCurrentBeat()/switchToBeat(_:)/addBeat() below (near currentSkadoodleDocument())
+    // for the full mechanism.
+    @State private var beats: [Beat] = []
+    @State private var currentBeatIndex: Int = 0
+    @State private var stampRegistry: [UUID: PlacedStamp]? = nil
+    @State private var frame0States: [UUID: StampBeatState] = [:]
+    @State private var showBeatPlayback: Bool = false
+    @State private var beatPlaybackFramesCache: [BeatPlaybackFrame] = []
+    @State private var beatPlaybackDurationsCache: [Double] = []
+    // Which beat the strip should highlight during playback. Set only once per beat transition
+    // (via BeatPlaybackView's onTransitionStart callback) — the crossfade itself comes from the
+    // scoped .animation(value:) on the strip thumbnails (see beatStrip), not from continuously
+    // mutating this 30 times/sec — an earlier attempt bound BeatPlaybackView's own per-tick
+    // progress directly into a DrawScreen @State var, which caused real, confirmed lag once
+    // beat count got into the 20-40 range (every tick force-reinvoked DrawScreen's whole body,
+    // including every thumbnail in the strip). Set to currentBeatIndex (not always 0) in
+    // startBeatPlayback() and retargetPlayback(to:), so the highlight starts wherever playback
+    // itself starts.
+    @State private var playbackHighlightBeat: Int = 0
+    // Bumped every time playback (re)starts from a specific beat — currently that's
+    // startBeatPlayback() and retargetPlayback(to:) (tapping a thumbnail mid-playback). Keyed
+    // into beatPlaybackOverlay's BeatPlaybackView via .id(...): changing a view's id forces
+    // SwiftUI to tear down and rebuild it from scratch (running .onDisappear on the old
+    // instance, a fresh init — including the new startBeat — on the new one) rather than just
+    // updating properties on the same live instance, which is what actually makes "tap a
+    // different frame mid-playback" restart the tween cleanly from the new beat instead of
+    // leaving the old timer/transitionIndex running.
+    @State private var playbackGeneration: Int = 0
+    // Multi-select + delete: an explicit button (not long-press — see its comment in
+    // beatsBar) enters selection mode, tap thumbs (index >= 1 only — Beat 0 can't be
+    // deleted) to add/remove, trash button calls deleteBeats(at:).
+    @State private var beatSelectionMode: Bool = false
+    @State private var selectedBeatIndices: Set<Int> = []
+    // Drag-to-reorder: only beats 1...beats.count participate — Beat 0 stays fixed at
+    // position 0, since it's stored separately (frame0States) rather than in the beats
+    // array. See moveBeat(from:to:) below for why this scope was chosen. draggingBeatIndex
+    // is the beat currently being dragged (nil when not dragging); dragOffsetX is that
+    // chip's live horizontal offset following the finger, reset to 0 on release. See
+    // beatStrip's .highPriorityGesture for why this is a manual DragGesture rather than
+    // onDrag/onDrop (that approach never reliably lifted inside ScrollView(.horizontal)).
+    @State private var draggingBeatIndex: Int? = nil
+    @State private var dragOffsetX: CGFloat = 0
+    // Copy/paste: pure in-memory clipboard of value-type Beat copies — no persistence needed,
+    // a fresh Copy simply overwrites whatever was there. See copySelectedBeats()/pasteBeats().
+    @State private var beatClipboard: [Beat] = []
     @State private var stampUndoStack: [[PlacedStamp]] = [] // unused - kept for DrawingCanvas binding
     @State private var stampRedoStack: [[PlacedStamp]] = [] // unused - kept for DrawingCanvas binding
     @State private var stampResizeStartSize: CGFloat = 0
@@ -3632,6 +4506,32 @@ struct DrawScreen: View {
                     resultKeywords = result.keywords
                     aiFailed = false
                 }
+            }
+        }
+    }
+
+    /// Experimental "WHAT IF?" — captures the current canvas exactly like
+    /// handleDone does, but sends it to fetchWhatIfSuggestions instead of
+    /// callSnoodleAI, and never touches resultImage/showResultCard. Used for
+    /// both the initial tap and AGAIN (re-reads the canvas fresh each time,
+    /// so drawing more between calls changes the suggestions).
+    func handleWhatIf() {
+        let visibleLayers = drawingLayers.filter { !hiddenLayerIds.contains($0.id) }
+        let visibleLayerOrder = layerOrder.filter { entry in
+            if case .drawing(let id) = entry { return !hiddenLayerIds.contains(id) }
+            if case .stamp(let id) = entry { return !hiddenLayerIds.contains(id) }
+            return true
+        }
+        let img = renderCanvasWithStamps(drawingLayers: visibleLayers, stamps: placedStamps, layerOrder: visibleLayerOrder, size: canvasSize, canvasColor: UIColor(opaqueCanvasColor), backgroundImage: canvasBackgroundImage, backgroundOffset: backgroundOffset, bgOpacity: bgOpacity, bgBlur: bgBlur, bgBrightness: bgBrightness, bgSaturation: bgSaturation)
+
+        isLoadingWhatIf = true
+        whatIfSuggestions = []
+        showWhatIfCards = true
+        Task {
+            let suggestions = await fetchWhatIfSuggestions(for: img)
+            await MainActor.run {
+                isLoadingWhatIf = false
+                whatIfSuggestions = suggestions
             }
         }
     }
@@ -3843,7 +4743,29 @@ struct DrawScreen: View {
                                          bgBrightness: bgBrightness, bgSaturation: bgSaturation,
                                          canvasColor: canvasColor)
         }
-        DrawingLayerCanvas(lines: layer.lines, currentLine: liveLine, canvasColor: bgColor,
+        // Beat-aware line visibility — mirrors resolvedDrawingLayers(forBeat:)'s filter (used
+        // by thumbnails/playback) exactly, now applied to the LIVE editing canvas too. This was
+        // previously scoped out on purpose ("thumbnails only for now"), but Eddie's own testing
+        // made the gap obvious: thumbnails correctly showed [1] [1,2] [1,2,3] [1,2,3,4] across 4
+        // beats, but the real canvas always showed all 4 lines no matter which beat was current
+        // — because layer.lines was passed to DrawingLayerCanvas unfiltered here. A line with no
+        // createdBeatIndex (drawn before Beats existed, or while Beat 0 was current) is always
+        // visible, same as everywhere else this filter is applied. No-op pre-fork
+        // (stampRegistry == nil), matching the zero-cost-for-ordinary-doodles guarantee used
+        // throughout this feature — every line's createdBeatIndex is nil until forked anyway.
+        //
+        // NOTE: this MUST be a single expression (ternary), not an if/else *statement* — this
+        // function is @ViewBuilder, which intercepts every if/else statement in its body and
+        // tries to build it into a View. Two branches that just assign a plain value (as an
+        // if/else statement would) each evaluate to Void, which is exactly the "Type '()'
+        // cannot conform to View'" build error this triggered the first time.
+        let visibleLines: [DrawingLine] = stampRegistry != nil
+            ? layer.lines.filter { line in
+                guard let created = line.createdBeatIndex else { return true }
+                return created <= currentBeatIndex
+              }
+            : layer.lines
+        DrawingLayerCanvas(lines: visibleLines, currentLine: liveLine, canvasColor: bgColor,
                            backgroundImage: eraserBg, backgroundOffset: backgroundOffset,
                            bgOpacity: 1.0, bgBlur: 0.0, bgBrightness: 0.0, bgSaturation: 1.0,
                            baseCanvasColor: canvasColor)
@@ -3896,7 +4818,13 @@ struct DrawScreen: View {
             isLongPressing: isLongPressing,
             stampResizeTargetId: stampResizeTargetId,
             isStampSelected: selectedStampId != nil,
-            drawingEnabled: !isStampMode,
+            // Also gated on !showBeatPlayback — the playback overlay covers the canvas
+            // visually, but that alone doesn't stop touches from reaching the interactive
+            // drawing surface underneath, which sits earlier in the same ZStack. Same
+            // reasoning for !isLiveFaceCanvasEnabled — face mode's own gesture handles
+            // strokes now (see LiveFaceCanvasView), so the flat canvas underneath needs to
+            // stop competing for the same touches, not just visually cede the space.
+            drawingEnabled: !isStampMode && !showBeatPlayback && !isLiveFaceCanvasEnabled,
             onBeforeDraw: {
                 if showLegacyImportBanner { withAnimation { showLegacyImportBanner = false } }
                 pushUndoSnapshot()
@@ -3987,11 +4915,34 @@ struct DrawScreen: View {
                 // land within the first slot or two, but a scrolled-away row won't show that
                 // on its own. colorRowScrollTrigger is watched by the ScrollViewReader below.
                 colorRowScrollTrigger += 1
+
+                // Beats: tag this stroke with which beat was current when it was drawn, so
+                // resolvedDrawingLayers(forBeat:) can later exclude it from earlier beats. No-op
+                // for every ordinary doodle (stampRegistry == nil) and for anything drawn
+                // while Beat 0 is current (nil stays nil — visible everywhere, same as Beat 0's
+                // own baseline, so no special-casing needed for that case). DrawingLine has no
+                // id, so the just-committed line is matched back into drawingLayers by its
+                // timestamp (set once, at commit — effectively unique per stroke) rather than
+                // reaching into DrawingCanvas's own capture code in DrawingEngine.swift.
+                if stampRegistry != nil, currentBeatIndex > 0 {
+                    for layerIdx in drawingLayers.indices {
+                        if let lineIdx = drawingLayers[layerIdx].lines.lastIndex(where: { $0.timestamp == line.timestamp }) {
+                            drawingLayers[layerIdx].lines[lineIdx].createdBeatIndex = currentBeatIndex
+                            break
+                        }
+                    }
+                }
             },
             currentLine: $currentLine
         )
             .contentShape(Rectangle())
-            .allowsHitTesting(!isLongPressing)
+            // !isLiveFaceCanvasEnabled here too — drawingEnabled above stops this
+            // canvas's own strokes from committing, but hit-testing is the separate
+            // concern that actually keeps its gesture recognizers from swallowing
+            // touches meant for LiveFaceCanvasView underneath (same class of gap
+            // fixed for showBeatPlayback's toolbar-tap issue — see that comment
+            // elsewhere in this file).
+            .allowsHitTesting(!isLongPressing && !isLiveFaceCanvasEnabled)
             .simultaneousGesture(
                 SpatialTapGesture()
                     .onEnded { value in
@@ -4022,9 +4973,21 @@ struct DrawScreen: View {
     // Extracted so the compiler can type-check WindowPinchView's many callbacks independently.
     @ViewBuilder
     var windowPinchView: some View {
+        // showBeatPlayback added here so the window-level pinch/pan/rotate/long-press/
+        // stamp-drag/tap recognizers below — attached directly to the app's UIWindow,
+        // "bypassing hitTest completely" per WindowPinchView's own doc comment — stop
+        // intercepting touches while the playback overlay is up. Without this, taps meant for
+        // ordinary SwiftUI toolbar buttons below the canvas could be swallowed by these
+        // window-wide recognizers before ever reaching the buttons, which is very likely why
+        // Eddie saw "none of the tool buttons respond" during playback (see the
+        // toolbar-tap-during-playback comment further down for the rest of that fix).
+        // isLiveFaceCanvasEnabled added for the same reason: these window-wide
+        // recognizers would otherwise compete with LiveFaceCanvasView's own pan
+        // gesture for the exact same touches.
         let blockGestures = showTextComposer || showPenStudio || showBgEditor ||
             showOpacitySheet || showCanvasBgSheet || showCanvasImagePicker ||
-            showSignInForPost || showPenColorPicker || showCanvasColorPicker || showVideoTimeline
+            showSignInForPost || showPenColorPicker || showCanvasColorPicker || showVideoTimeline ||
+            showBeatPlayback || isLiveFaceCanvasEnabled
         WindowPinchView(
             placedStamps: $placedStamps,
             stampResizeStartSize: $stampResizeStartSize,
@@ -4720,6 +5683,23 @@ struct DrawScreen: View {
                     GeometryReader { geo in
                         // Canvas color — always rendered first so bg image opacity tints correctly
                         canvasColor
+
+                        // Live face canvas — v1, see isLiveFaceCanvasEnabled above. Sits in the
+                        // same z-position as the static background image below (this first pass
+                        // treats them as alternatives, not stacked). Now the active drawing
+                        // surface in this mode — it owns touches itself (hit-testing enabled,
+                        // its own pan gesture) while mainDrawingCanvasView/StampCanvasView/
+                        // windowPinchView are all gated off above/below so they stop competing
+                        // for the same touches.
+                        if isLiveFaceCanvasEnabled {
+                            LiveFaceCanvasView(
+                                tracker: liveFaceCanvas,
+                                strokeColor: currentColor,
+                                lineWidth: lineWidth,
+                                isEraser: isEraser
+                            )
+                        }
+
                         // Background image layer — rendered here so SwiftUI modifiers apply cleanly
                         if let bgImg = canvasBackgroundImage {
                             let imgW = bgImg.size.width, imgH = bgImg.size.height
@@ -4767,7 +5747,11 @@ struct DrawScreen: View {
                             onStampDeleted: { id in removeStampFromLayerOrder(id) }
                         )
                         .frame(width: canvasSize.width, height: canvasSize.height)
-                        .allowsHitTesting(true)
+                        // Same reasoning as mainDrawingCanvasView's drawingEnabled above — the
+                        // playback overlay sits visually on top, but hit-testing is a separate
+                        // concern from z-order and needs its own explicit gate. Same for face
+                        // mode — LiveFaceCanvasView owns touches while it's active.
+                        .allowsHitTesting(!showBeatPlayback && !isLiveFaceCanvasEnabled)
                         // Selection indicator — snug bounding rect
                         snugRectOverlay
                         // Magic menu renders on top of all stamps
@@ -4779,6 +5763,13 @@ struct DrawScreen: View {
                         .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
                         .fixedSize()
                         .clipped()
+
+                        // Live playback — see beatPlaybackOverlay's own doc comment. Last
+                        // sibling in this GeometryReader so it renders on top of everything
+                        // else (background, drawing, stamps) when active, matching the
+                        // existing top-leading sizing convention the stamps ZStack above uses.
+                        beatPlaybackOverlay
+                            .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
                     }
                     .cornerRadius(12)
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.gray.opacity(0.25), lineWidth: 1))
@@ -4803,6 +5794,8 @@ struct DrawScreen: View {
                                 voiceUnrecognizedFlashText = nil
                             }
                         }
+
+                    beatsBar
 
                     VStack(spacing: 10) {
                         HStack(spacing: 8) {
@@ -5005,6 +5998,23 @@ struct DrawScreen: View {
                                     .foregroundColor(voiceCommands.isListening ? .red : .secondary)
                             }
 
+                            // v1 live face canvas toggle — experimental, temporary placement
+                            // (Eddie: "put it anywhere u can find room"). Not guarded by
+                            // LiveFaceCanvasTracker.isSupported yet since this is a dev-only
+                            // test pass — worth adding before this goes anywhere near a release.
+                            Button {
+                                isLiveFaceCanvasEnabled.toggle()
+                                if isLiveFaceCanvasEnabled {
+                                    liveFaceCanvas.start()
+                                } else {
+                                    liveFaceCanvas.stop()
+                                }
+                            } label: {
+                                Image(systemName: isLiveFaceCanvasEnabled ? "face.smiling.inverse" : "face.smiling")
+                                    .font(.system(size: 18, weight: .medium))
+                                    .foregroundColor(isLiveFaceCanvasEnabled ? .blue : .secondary)
+                            }
+
                             Button {
                                 showThicknessPicker.toggle()
                             } label: {
@@ -5097,6 +6107,9 @@ struct DrawScreen: View {
                                         chapterBreaks = []
                                         targetContentDurationSeconds = 20
                                     }
+                                    // Canvas is now fully empty either way — see
+                                    // resetBeatsIfActive()'s doc comment for why Beats resets too.
+                                    resetBeatsIfActive()
                                 } else {
                                     showClearSheet = true
                                 }
@@ -5121,6 +6134,7 @@ struct DrawScreen: View {
                                     lastStrokeWasEraser = false
                                     chapterBreaks = []
                                     targetContentDurationSeconds = 20
+                                    resetBeatsIfActive()
                                 }
                                 if canvasBackgroundImage != nil {
                                     Button("Clear Background", role: .destructive) {
@@ -5193,6 +6207,20 @@ struct DrawScreen: View {
                         .padding(.bottom, 10)
                     }
                     .padding(.top, 10)
+                    // Eddie: "have selecting any controls invisibly switch to edit mode?" —
+                    // a single tap anywhere in this toolbar (color row, eraser, stamp/text
+                    // buttons, mic, thickness, undo/redo/clear, layers toggle) both stops
+                    // playback AND lets whatever control was actually tapped fire its own
+                    // normal action, in the same touch. .simultaneousGesture (not .gesture) is
+                    // what makes that possible — it recognizes alongside each Button's own tap
+                    // rather than intercepting/replacing it, so nothing about how any of these
+                    // buttons already work needed to change. stopPlaybackForToolInteraction()
+                    // itself no-ops when playback isn't running, so this is harmless during
+                    // ordinary editing too. Pairs with blockGestures gaining showBeatPlayback
+                    // above (windowPinchView) — without that, the window-level gesture
+                    // recognizers were very likely swallowing these taps before they ever got
+                    // here in the first place.
+                    .simultaneousGesture(TapGesture().onEnded { stopPlaybackForToolInteraction() })
                 }
 
                 // Layers side panel
@@ -5230,6 +6258,97 @@ struct DrawScreen: View {
                     Color.black.opacity(0.4)
                         .ignoresSafeArea()
                         .transition(.opacity)
+                }
+
+                // "WHAT IF?" dimming + suggestion cards — experimental, independent of the
+                // result-card flow above. See handleWhatIf() and CLAUDE.md.
+                if showWhatIfCards {
+                    Color.black.opacity(0.4)
+                        .ignoresSafeArea()
+                        .transition(.opacity)
+                        .onTapGesture { showWhatIfCards = false }
+
+                    VStack(spacing: 16) {
+                        Text("WHAT IF…")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(.white)
+                            .opacity(0.8)
+
+                        if isLoadingWhatIf {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(1.3)
+                                .padding(.vertical, 24)
+                        } else if whatIfSuggestions.isEmpty {
+                            Text("Couldn't come up with anything — try again?")
+                                .font(.system(size: 15))
+                                .foregroundColor(.white.opacity(0.8))
+                                .multilineTextAlignment(.center)
+                                .padding(.vertical, 24)
+                        } else {
+                            VStack(spacing: 10) {
+                                ForEach(whatIfSuggestions, id: \.self) { idea in
+                                    Button {
+                                        selectedWhatIfIdea = idea
+                                        showWhatIfCards = false
+                                    } label: {
+                                        Text(idea)
+                                            .font(.system(size: 16, weight: .medium))
+                                            .foregroundColor(.primary)
+                                            .multilineTextAlignment(.center)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 14)
+                                            .padding(.horizontal, 16)
+                                            .background(Color(uiColor: .secondarySystemBackground))
+                                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                                    }
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 24) {
+                            Button("AGAIN") { handleWhatIf() }
+                                .disabled(isLoadingWhatIf)
+                            Button("CANCEL") { showWhatIfCards = false }
+                        }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.top, 4)
+                    }
+                    .padding(20)
+                    .frame(maxWidth: 340)
+                    .transition(.scale.combined(with: .opacity))
+                }
+
+                // Selected "WHAT IF?" idea pill — stays visible while the user keeps
+                // drawing toward it. Tap to dismiss. Purely a reminder; nothing reads
+                // this value back (no auto-generation), matching the v0.1 scope.
+                if let idea = selectedWhatIfIdea, !showWhatIfCards {
+                    VStack {
+                        Button {
+                            selectedWhatIfIdea = nil
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "lightbulb.fill")
+                                    .font(.system(size: 12))
+                                Text(idea)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .lineLimit(1)
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .opacity(0.6)
+                            }
+                            .foregroundColor(.primary)
+                            .padding(.vertical, 8)
+                            .padding(.horizontal, 14)
+                            .background(.thinMaterial)
+                            .clipShape(Capsule())
+                        }
+                        .padding(.top, 6)
+                        Spacer()
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .allowsHitTesting(true)
                 }
 
                 // Generating spinner overlay
@@ -5430,6 +6549,18 @@ struct DrawScreen: View {
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
+                    // Experimental "WHAT IF?" entry point — see handleWhatIf().
+                    if !isGeneratingCaption && !showResultCard {
+                        Button {
+                            handleWhatIf()
+                        } label: {
+                            Image(systemName: "lightbulb.fill")
+                                .foregroundStyle(.yellow)
+                        }
+                        .disabled(allLinesEmpty && placedStamps.isEmpty && canvasBackgroundImage == nil)
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
                     if isGeneratingCaption {
                         ProgressView().scaleEffect(0.8)
                     } else if !showResultCard {
@@ -5441,6 +6572,8 @@ struct DrawScreen: View {
             }
             .animation(.easeInOut(duration: 0.2), value: isGeneratingCaption)
             .animation(.easeInOut(duration: 0.2), value: showResultCard)
+            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: showWhatIfCards)
+            .animation(.easeInOut(duration: 0.2), value: selectedWhatIfIdea)
             .sheet(isPresented: $showSignInForPost) {
                 SignInView(onComplete: {
                     saveResult()
@@ -5513,6 +6646,7 @@ struct DrawScreen: View {
         // to call unconditionally (VoiceCommandManager.stop() is a no-op if already stopped).
         .onDisappear {
             voiceCommands.stop()
+            liveFaceCanvas.stop()
         }
     }
 }
