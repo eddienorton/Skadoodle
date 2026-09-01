@@ -197,15 +197,6 @@ struct CanvasSnapshot {
     var bgBlur: Double = 0.0
     var bgBrightness: Double = 0.0
     var bgSaturation: Double = 1.0
-    // Beats (animated doodle) — without these, undo/redo would restore drawingLayers/stamps
-    // to an earlier point while leaving the Beats bookkeeping (which beat is current, what
-    // Beat 0's stable snapshot was, what each beat's stamp overrides were) pointing at
-    // whatever it last was, silently going out of sync with what's back on screen. Defaults
-    // here match "never used Beats" exactly, so every existing call site that builds a
-    // CanvasSnapshot without mentioning these three still compiles and behaves identically.
-    var beats: [Beat] = []
-    var currentBeatIndex: Int = 0
-    var beat0BaseStamps: [PlacedStamp]? = nil
 }
 
 struct DrawingLine {
@@ -217,14 +208,6 @@ struct DrawingLine {
     var penType: PenType = .pencil
     var colorB: Color = .blue   // second color for dualTone pens
     var timestamp: Date = Date()  // set at stroke commit; used for timelapse chronological ordering
-    // Animated-doodle Beats (see Skadoodle_Animation_Spec.md / CLAUDE.md). nil = today's exact
-    // behavior: visible on every beat, same as any stroke drawn before this feature existed, or
-    // any stroke drawn while Beat 0 is current. A non-nil value means this stroke was drawn
-    // while that beat index was current, and should only appear from that beat onward — see
-    // DrawScreen.swift's resolvedDrawingLayers(forBeat:). Tagged after the fact in
-    // onStrokeCommitted (matched back into drawingLayers by timestamp), not at capture time —
-    // DrawingCanvas's own stroke-capture code in this file is untouched.
-    var createdBeatIndex: Int? = nil
 }
 
 // Holds mutable gesture flags that must be visible synchronously across events

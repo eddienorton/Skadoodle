@@ -140,7 +140,7 @@ extension PenType: Codable {
 
 extension DrawingLine: Codable {
     private enum CodingKeys: String, CodingKey {
-        case px, py, widths, color, colorB, lineWidth, isEraser, penType, timestamp, createdBeatIndex
+        case px, py, widths, color, colorB, lineWidth, isEraser, penType, timestamp
     }
 
     func encode(to encoder: Encoder) throws {
@@ -155,7 +155,6 @@ extension DrawingLine: Codable {
         try c.encode(isEraser,                     forKey: .isEraser)
         try c.encode(penType,                      forKey: .penType)
         try c.encode(timestamp.timeIntervalSince1970, forKey: .timestamp)
-        try c.encodeIfPresent(createdBeatIndex,    forKey: .createdBeatIndex)
     }
 
     init(from decoder: Decoder) throws {
@@ -171,7 +170,6 @@ extension DrawingLine: Codable {
         penType   = try c.decode(PenType.self, forKey: .penType)
         let ts    = try c.decodeIfPresent(Double.self, forKey: .timestamp)
         timestamp = ts.map { Date(timeIntervalSince1970: $0) } ?? Date(timeIntervalSince1970: 0)
-        createdBeatIndex = try c.decodeIfPresent(Int.self, forKey: .createdBeatIndex)
     }
 }
 
@@ -268,19 +266,6 @@ struct SkadoodleDocument: Codable {
     // existed. Old .skadoodle files decode this as nil automatically (synthesized Codable
     // treats a missing key on an Optional as absent, not an error).
     var targetContentDurationSeconds: Double? = nil
-    // Animated-doodle "Beats" (see Skadoodle_Animation_Spec.md). Empty array
-    // = today's exact behavior, no beats ever added — this is the state
-    // every doodle saved before this field existed decodes into
-    // automatically (synthesized Codable falls back to a property's default
-    // value for a missing key), so nothing needs migrating. Stamp-only for
-    // now; lines/layerOrder are not beat-aware yet.
-    var beats: [Beat] = []
-    // v2 per-frame stamp model (see Beat's own doc comment in BeatTween.swift for the full
-    // story): once `beats` is non-empty, `placedStamps` above stops meaning "Beat 0's
-    // contents" and becomes the stamp identity registry instead — frame 0's own actual
-    // presence/state lives here. Empty/absent = same zero-regression path as `beats` being
-    // empty; only ever consulted once beats is non-empty (see stamps(atBeat:)).
-    var frame0States: [UUID: StampBeatState] = [:]
 }
 
 // MARK: - LayerEntry Codable
@@ -387,68 +372,5 @@ extension PlacedStamp: Codable {
         shadowOffsetY  = try c.decodeIfPresent(Double.self,        forKey: .shadowOffsetY)  ?? 2.0
         let ts         = try c.decodeIfPresent(Double.self,        forKey: .createdAt)
         createdAt      = ts.map { Date(timeIntervalSince1970: $0) } ?? Date(timeIntervalSince1970: 0)
-    }
-}
-
-// MARK: - StampBeatState / Beat Codable
-//
-// StampBeatState (BeatTween.swift) holds a CGPoint, which — like PlacedStamp's
-// position above — is not natively Codable in this codebase, so it's broken
-// into x/y doubles the same way.
-
-extension StampBeatState: Codable {
-    private enum CodingKeys: String, CodingKey {
-        case px, py, size, rotation, opacity, flipX, flipY
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(Double(position.x), forKey: .px)
-        try c.encode(Double(position.y), forKey: .py)
-        try c.encode(Double(size),       forKey: .size)
-        try c.encode(rotation,           forKey: .rotation)
-        try c.encode(opacity,            forKey: .opacity)
-        try c.encode(flipX,              forKey: .flipX)
-        try c.encode(flipY,              forKey: .flipY)
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let px = CGFloat(try c.decode(Double.self, forKey: .px))
-        let py = CGFloat(try c.decode(Double.self, forKey: .py))
-        position = CGPoint(x: px, y: py)
-        size     = CGFloat(try c.decode(Double.self, forKey: .size))
-        rotation = try c.decode(Double.self, forKey: .rotation)
-        opacity  = try c.decode(Double.self, forKey: .opacity)
-        flipX    = try c.decode(Bool.self,   forKey: .flipX)
-        flipY    = try c.decode(Bool.self,   forKey: .flipY)
-    }
-}
-
-extension Beat: Codable {
-    // Manual, not synthesized: Codable synthesis only fires when the
-    // conformance is declared in the same file as the type itself (see
-    // LayerEntry above, and StampTools.swift/DrawingEngine.swift generally —
-    // type definitions live in their "home" file, Codable conformance lives
-    // here). Beat is defined in BeatTween.swift, so this has to be explicit.
-    // newStamps (v1 delta model) intentionally dropped — v2's stampStates alone is now a
-    // beat's complete, self-contained membership. Any same-day test doodle saved under the
-    // old shape simply has its newStamps key ignored on decode (decoder only reads keys
-    // listed in CodingKeys); not treated as data worth migrating, since Beats is same-session
-    // experimental data, not shipped.
-    private enum CodingKeys: String, CodingKey { case id, duration, stampStates }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(id,          forKey: .id)
-        try c.encode(duration,    forKey: .duration)
-        try c.encode(stampStates, forKey: .stampStates)
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id          = try c.decode(UUID.self, forKey: .id)
-        duration    = try c.decodeIfPresent(Double.self, forKey: .duration) ?? 1.0
-        stampStates = try c.decodeIfPresent([UUID: StampBeatState].self, forKey: .stampStates) ?? [:]
     }
 }
