@@ -1363,6 +1363,65 @@ struct DrawScreen: View {
     // header for why.
     @StateObject private var liveFaceCanvas = LiveFaceCanvasTracker()
     @State private var isLiveFaceCanvasEnabled = false
+    /// Aug 16, second pass: Eddie's "suspend camera updating but let you draw
+    /// on that static mesh" idea — freezes the tracked mesh's shape/pose so
+    /// drawing doesn't mean chasing a moving face. Reset to false whenever
+    /// face mode itself toggles off (see the face-mode button below), so
+    /// re-entering face mode always starts live, not still frozen from last
+    /// time. See LiveFaceCanvasView.isMeshFrozen for the actual mechanism.
+    @State private var isFaceMeshFrozen = false
+    /// Bumped by the Clear button while face mode is active — see that
+    /// button below and LiveFaceCanvasView.clearToken/Coordinator.clearPaint().
+    @State private var faceCanvasClearToken = 0
+    /// Aug 16, stamps-on-mesh v1: set when the stamp picker (StampToolButton,
+    /// below) is used while face mode is active — instead of placing a real
+    /// PlacedStamp at canvas center like the flat canvas does (autoPlaceStamp),
+    /// the picker just records what was picked and the NEXT tap on the mesh
+    /// bakes it into the live paint texture there, the same way a pen stroke
+    /// does. Exactly one of these two is ever set at a time (emoji vs. a
+    /// custom/photo/doodle image) — see the onPlace closure at the
+    /// StampToolButton call site. Cleared either by LiveFaceCanvasView after
+    /// placing (Coordinator.onStampPlaced) or by the Cancel button on the
+    /// "tap your face to place it" banner.
+    @State private var pendingFaceStampEmoji: String? = nil
+    @State private var pendingFaceStampImage: UIImage? = nil
+    /// Aug 16, stamps-on-mesh sizing fix: Eddie — "we cant size them so they
+    /// end up smal stamps on the mask." Every stamp was baking in at a
+    /// hardcoded fraction of the texture (FaceLiveTexture.stampImage's
+    /// sizeFraction default), no user control at all. This is a fraction of
+    /// the full texture (same units stampImage already takes), adjustable
+    /// via pinch on the preview in the pending-stamp banner below — persists
+    /// across placements (like lineWidth/selectedStamp) rather than
+    /// resetting each time, so picking a size once carries forward.
+    @State private var pendingFaceStampSizeFraction: CGFloat = 0.30
+    /// Live in-progress pinch delta on top of pendingFaceStampSizeFraction —
+    /// see faceStampSizeGesture below. 1.0 = no change yet this gesture.
+    @GestureState private var pendingFaceStampPinchDelta: CGFloat = 1.0
+
+    /// Keeps a pinched stamp size from going invisibly small or comically
+    /// larger than the mesh itself. 0.08 ≈ a small accent stamp, 0.7 ≈
+    /// covers most of the face — both first guesses, worth tuning once seen
+    /// next to a real face on device, same as every other size constant in
+    /// this feature.
+    private func clampedStampSizeFraction(_ raw: CGFloat) -> CGFloat {
+        min(max(raw, 0.08), 0.7)
+    }
+
+    /// Pinch-to-resize for the pending face stamp preview. `.updating` drives
+    /// the live preview size during the gesture (see livePreviewFraction
+    /// above) without touching the persisted value; `.onEnded` is what
+    /// actually commits the new size to pendingFaceStampSizeFraction, so it
+    /// carries forward to the next stamp too, same as lineWidth does for pen
+    /// strokes.
+    private var faceStampSizeGesture: some Gesture {
+        MagnificationGesture()
+            .updating($pendingFaceStampPinchDelta) { value, state, _ in
+                state = value
+            }
+            .onEnded { value in
+                pendingFaceStampSizeFraction = clampedStampSizeFraction(pendingFaceStampSizeFraction * value)
+            }
+    }
     /// Currently-showing category readout (nil = none showing). Eddie's model: every
     /// categorized word is either a category title or one of its options — saying either one
     /// shows the SAME thing, that category's name plus its full option list, differing only in
@@ -3480,8 +3539,14 @@ struct DrawScreen: View {
         // exist, this doesn't guess which ones — it opens the SAME real confirmation dialog
         // (showClearSheet) the button opens, requiring an actual tap to confirm, same
         // destructive-action safety net as the manual button already has. No-op if the canvas
-        // is already empty, matching the real button's `.disabled` state.
+        // is already empty, matching the real button's `.disabled` state. Aug 16: also mirrors
+        // the real button's face-mode branch — "clear" while face mode is on resets the live
+        // paint texture, not the (hidden, irrelevant) real canvas.
         case "clear":
+            guard !isLiveFaceCanvasEnabled else {
+                faceCanvasClearToken += 1
+                return
+            }
             guard !(allLinesEmpty && placedStamps.isEmpty && canvasBackgroundImage == nil) else { return }
             let thingCount = (allLinesEmpty ? 0 : 1) + (placedStamps.isEmpty ? 0 : 1) + (canvasBackgroundImage != nil ? 1 : 0)
             if thingCount == 1 {
@@ -5684,22 +5749,86 @@ struct DrawScreen: View {
                         // Canvas color — always rendered first so bg image opacity tints correctly
                         canvasColor
 
-                        // Live face canvas — v1, see isLiveFaceCanvasEnabled above. Sits in the
-                        // same z-position as the static background image below (this first pass
-                        // treats them as alternatives, not stacked). Now the active drawing
-                        // surface in this mode — it owns touches itself (hit-testing enabled,
-                        // its own pan gesture) while mainDrawingCanvasView/StampCanvasView/
-                        // windowPinchView are all gated off above/below so they stop competing
-                        // for the same touches.
+                        // Live face canvas — v4, see isLiveFaceCanvasEnabled above. Aug 16: this
+                        // is now a full mode switch, not a layer — while it's on, it's the ONLY
+                        // thing rendered in this GeometryReader (besides the plain canvasColor
+                        // fill behind it). Everything else — background image, real drawing/
+                        // stamp layers, all their gesture handling — is wrapped in the
+                        // `if !isLiveFaceCanvasEnabled` block below and doesn't render at all,
+                        // not just hit-test-disabled. Nothing about the real saved doodle is
+                        // touched; it's just not what's on screen while this is active. See
+                        // LiveFaceCanvasView.swift's header for the fuller reasoning.
                         if isLiveFaceCanvasEnabled {
                             LiveFaceCanvasView(
                                 tracker: liveFaceCanvas,
                                 strokeColor: currentColor,
                                 lineWidth: lineWidth,
-                                isEraser: isEraser
+                                isEraser: isEraser,
+                                isMeshFrozen: isFaceMeshFrozen,
+                                clearToken: faceCanvasClearToken,
+                                pendingStampEmoji: $pendingFaceStampEmoji,
+                                pendingStampImage: $pendingFaceStampImage,
+                                pendingStampSizeFraction: $pendingFaceStampSizeFraction
                             )
+
+                            // Aug 16, stamps-on-mesh v1: the only visible sign a stamp is
+                            // "armed" and waiting for a tap — without this, picking a stamp from
+                            // the tray while in face mode would silently do nothing until you
+                            // happened to tap the mesh, with no clue why. See DrawScreen's
+                            // StampToolButton onPlace closure below for how this gets set.
+                            if pendingFaceStampEmoji != nil || pendingFaceStampImage != nil {
+                                VStack {
+                                    Spacer()
+                                    // Sizing fix, same day: a pinchable preview, since the
+                                    // hardcoded fixed size Eddie hit ("we cant size them so they
+                                    // end up smal stamps") had no user control at all. Preview
+                                    // side length is a rough screen-points stand-in for the
+                                    // texture's own sizeFraction units (geo.size.width is a
+                                    // reasonable proxy for "the mesh's own width," close enough
+                                    // for relative pinch feedback — not meant to be a pixel-exact
+                                    // preview of the baked result). Sized independently of WHERE
+                                    // it'll land — position is still chosen separately, by the tap
+                                    // on the mesh that actually places it.
+                                    let livePreviewFraction = clampedStampSizeFraction(pendingFaceStampSizeFraction * pendingFaceStampPinchDelta)
+                                    Group {
+                                        if let img = pendingFaceStampImage {
+                                            Image(uiImage: img)
+                                                .resizable()
+                                                .scaledToFit()
+                                        } else if let emoji = pendingFaceStampEmoji {
+                                            Text(emoji)
+                                                .font(.system(size: geo.size.width * livePreviewFraction * 0.8))
+                                        }
+                                    }
+                                    .frame(width: geo.size.width * livePreviewFraction, height: geo.size.width * livePreviewFraction)
+                                    .gesture(faceStampSizeGesture)
+                                    .padding(.bottom, 10)
+
+                                    HStack(spacing: 10) {
+                                        Text("Pinch to resize · tap your face to place it")
+                                            .font(.system(size: 13, weight: .medium))
+                                        Button("Cancel") {
+                                            pendingFaceStampEmoji = nil
+                                            pendingFaceStampImage = nil
+                                        }
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(.red)
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
+                                    .background(Color(UIColor.secondarySystemBackground).opacity(0.92))
+                                    .cornerRadius(12)
+                                    .padding(.bottom, 28)
+                                }
+                                .allowsHitTesting(true)
+                            }
                         }
 
+                        // The normal layered canvas — background image, real drawing/stamp
+                        // layers, and all their gesture handling. Hidden entirely (not just
+                        // hit-test-disabled) while face mode is on, since LiveFaceCanvasView
+                        // above is the whole canvas in that mode. See its comment above.
+                        if !isLiveFaceCanvasEnabled {
                         // Background image layer — rendered here so SwiftUI modifiers apply cleanly
                         if let bgImg = canvasBackgroundImage {
                             let imgW = bgImg.size.width, imgH = bgImg.size.height
@@ -5749,9 +5878,8 @@ struct DrawScreen: View {
                         .frame(width: canvasSize.width, height: canvasSize.height)
                         // Same reasoning as mainDrawingCanvasView's drawingEnabled above — the
                         // playback overlay sits visually on top, but hit-testing is a separate
-                        // concern from z-order and needs its own explicit gate. Same for face
-                        // mode — LiveFaceCanvasView owns touches while it's active.
-                        .allowsHitTesting(!showBeatPlayback && !isLiveFaceCanvasEnabled)
+                        // concern from z-order and needs its own explicit gate.
+                        .allowsHitTesting(!showBeatPlayback)
                         // Selection indicator — snug bounding rect
                         snugRectOverlay
                         // Magic menu renders on top of all stamps
@@ -5770,6 +5898,7 @@ struct DrawScreen: View {
                         // existing top-leading sizing convention the stamps ZStack above uses.
                         beatPlaybackOverlay
                             .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
+                        } // end !isLiveFaceCanvasEnabled
                     }
                     .cornerRadius(12)
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.gray.opacity(0.25), lineWidth: 1))
@@ -5882,7 +6011,16 @@ struct DrawScreen: View {
                                 }
                             }
 
-                            // Stamp button — LEFT of pen, enters/exits stamp mode or opens picker
+                            // Stamp button — LEFT of pen, enters/exits stamp mode or opens picker.
+                            // Aug 16, stamps-on-mesh v1: this same button/picker is shared with
+                            // face mode (it lives outside the `if !isLiveFaceCanvasEnabled` block,
+                            // same as the rest of this toolbar row) — these three callbacks branch
+                            // on isLiveFaceCanvasEnabled so picking a stamp arms it for a tap on
+                            // the mesh instead of silently placing a PlacedStamp on the real,
+                            // hidden canvas (the same category of bug the Clear button had before
+                            // it got fixed). Multi-select in face mode is deliberately narrowed to
+                            // "arm the last one picked" rather than staggering several at once —
+                            // there's no flat canvas to stagger them across.
                             StampToolButton(
                                 selectedStamp: $selectedStamp,
                                 placedStamps: $placedStamps,
@@ -5890,9 +6028,31 @@ struct DrawScreen: View {
                                 selectedCustomStampId: $lastCustomStampIdString,
                                 isCustomStampMode: $isCustomStampMode,
                                 canvasSize: canvasSize,
-                                onPlace: { autoPlaceStamp() },
-                                onPlaceMultipleStamps: { ids in placeFullPhotoStamps(ids) },
-                                onPlaceMultipleEmojis: { emojis in placeMultipleEmojis(emojis) },
+                                onPlace: {
+                                    guard isLiveFaceCanvasEnabled else { autoPlaceStamp(); return }
+                                    if isCustomStampMode, let customId = UUID(uuidString: lastCustomStampIdString),
+                                       let img = CustomStampManager.shared.stamps.first(where: { $0.id == customId })?.image {
+                                        pendingFaceStampImage = img
+                                        pendingFaceStampEmoji = nil
+                                    } else {
+                                        pendingFaceStampEmoji = selectedStamp
+                                        pendingFaceStampImage = nil
+                                    }
+                                },
+                                onPlaceMultipleStamps: { ids in
+                                    guard isLiveFaceCanvasEnabled else { placeFullPhotoStamps(ids); return }
+                                    if let lastId = ids.last, let img = CustomStampManager.shared.stamps.first(where: { $0.id == lastId })?.image {
+                                        pendingFaceStampImage = img
+                                        pendingFaceStampEmoji = nil
+                                    }
+                                },
+                                onPlaceMultipleEmojis: { emojis in
+                                    guard isLiveFaceCanvasEnabled else { placeMultipleEmojis(emojis); return }
+                                    if let last = emojis.last {
+                                        pendingFaceStampEmoji = last
+                                        pendingFaceStampImage = nil
+                                    }
+                                },
                                 voiceOpenTrigger: voiceOpenStampsTrigger
                             )
 
@@ -6008,11 +6168,29 @@ struct DrawScreen: View {
                                     liveFaceCanvas.start()
                                 } else {
                                     liveFaceCanvas.stop()
+                                    // Always re-enter face mode live, not
+                                    // still frozen from whatever state it
+                                    // was left in last time.
+                                    isFaceMeshFrozen = false
                                 }
                             } label: {
                                 Image(systemName: isLiveFaceCanvasEnabled ? "face.smiling.inverse" : "face.smiling")
                                     .font(.system(size: 18, weight: .medium))
                                     .foregroundColor(isLiveFaceCanvasEnabled ? .blue : .secondary)
+                            }
+
+                            // Aug 16, second pass — Eddie: "suspend camera updating but let
+                            // you draw on that static mesh." Only meaningful while face mode
+                            // is on; hidden otherwise rather than shown-but-disabled, since it
+                            // has nothing to act on outside face mode.
+                            if isLiveFaceCanvasEnabled {
+                                Button {
+                                    isFaceMeshFrozen.toggle()
+                                } label: {
+                                    Image(systemName: isFaceMeshFrozen ? "snowflake.circle.fill" : "snowflake")
+                                        .font(.system(size: 18, weight: .medium))
+                                        .foregroundColor(isFaceMeshFrozen ? .blue : .secondary)
+                                }
                             }
 
                             Button {
@@ -6077,6 +6255,15 @@ struct DrawScreen: View {
                             }
                             .disabled(redoStack.isEmpty)
                             Button("Clear") {
+                                // Face mode: the real canvas (drawingLayers/placedStamps/
+                                // canvasBackgroundImage) is hidden and untouched while face
+                                // mode is on — Clear has nothing to do with it. Bumping this
+                                // token is what actually resets the visible thing, the live
+                                // paint texture on the mesh. See LiveFaceCanvasView.clearToken.
+                                guard !isLiveFaceCanvasEnabled else {
+                                    faceCanvasClearToken += 1
+                                    return
+                                }
                                 let thingCount = (allLinesEmpty ? 0 : 1) + (placedStamps.isEmpty ? 0 : 1) + (canvasBackgroundImage != nil ? 1 : 0)
                                 if thingCount == 1 {
                                     // Only one thing — clear it directly, no sheet
@@ -6114,9 +6301,13 @@ struct DrawScreen: View {
                                     showClearSheet = true
                                 }
                             }
-                            .foregroundColor(allLinesEmpty && placedStamps.isEmpty && canvasBackgroundImage == nil ? .gray.opacity(0.4) : .red)
+                            // Face mode: always enabled/red rather than gated on the real
+                            // canvas's (irrelevant, hidden) empty state — there's no cheap way
+                            // to know whether the live paint texture actually has anything on
+                            // it, and tapping Clear on an already-blank mask is harmless.
+                            .foregroundColor(isLiveFaceCanvasEnabled || !(allLinesEmpty && placedStamps.isEmpty && canvasBackgroundImage == nil) ? .red : .gray.opacity(0.4))
                             .font(.system(size: 16, weight: .medium))
-                            .disabled(allLinesEmpty && placedStamps.isEmpty && canvasBackgroundImage == nil)
+                            .disabled(!isLiveFaceCanvasEnabled && allLinesEmpty && placedStamps.isEmpty && canvasBackgroundImage == nil)
                             .confirmationDialog("Clear Canvas", isPresented: $showClearSheet, titleVisibility: .visible) {
                                 // Sheet only shown when 2+ things exist — Clear All always relevant
                                 Button("Clear All", role: .destructive) {
