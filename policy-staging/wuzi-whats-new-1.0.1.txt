@@ -1,0 +1,3 @@
+• If recording stops — for example, because iOS closed WhereWuzi or location access changed — WhereWuzi now alerts you about 30 minutes later so you can resume.
+• The alert is Time Sensitive, so it reaches you even with a Focus or Do Not Disturb on. You can change this in iOS Settings > Notifications > WhereWuzi.
+• Clearer guidance about what happens when you swipe WhereWuzi away in the app switcher.

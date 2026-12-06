@@ -1,0 +1,103 @@
+{
+  "disableAutoMode": "disable",
+  "allowManagedPermissionRulesOnly": true,
+  "allowManagedHooksOnly": true,
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "disableBypassPermissionsMode": "disable",
+    "blockWritesOutsideWorkingDirectories": true,
+    "denyInsteadOfPrompting": true,
+    "allow": [
+      "WebSearch"
+    ],
+    "deny": [
+      "Edit(//Library/**)",
+      "Edit(//System/**)",
+      "Edit(//Applications/**)",
+      "Edit(//usr/**)",
+      "Edit(//private/etc/**)",
+      "Edit(//private/var/db/**)",
+      "Read(~/.ssh/**)",
+      "Read(~/Library/Keychains/**)",
+      "Read(~/Library/Mail/**)",
+      "Read(~/Library/Messages/**)",
+      "Bash(xcrun simctl erase*)",
+      "Bash(xcrun simctl delete*)",
+      "Bash(xcrun devicectl*)",
+      "Bash(xcrun altool*)",
+      "Bash(xcrun notarytool*)",
+      "Bash(sudo*)"
+    ],
+    "ask": [
+      "Bash(rm -r *)",
+      "Bash(rm -rf *)",
+      "Bash(rm -fr *)",
+      "Bash(rm -R *)",
+      "Bash(find * -delete*)",
+      "Bash(git push*)",
+      "Bash(git reset --hard*)",
+      "Bash(git clean*)",
+      "Bash(git branch -D*)",
+      "Bash(git checkout -- *)",
+      "Bash(git restore*)",
+      "Bash(git rebase*)",
+      "Bash(git stash drop*)",
+      "Bash(git stash clear*)",
+      "Bash(xcrun simctl uninstall*)",
+      "Bash(chmod -R*)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "autoAllowBashIfSandboxed": true,
+    "excludedCommands": [],
+    "filesystem": {
+      "allowWrite": [
+        "/var/folders/lf/nk8260ds0dl04p3qmrcxs31r0000gn/T/",
+        "/Users/edwardbrayman/Library/Caches/org.swift.swiftpm/"
+      ],
+      "denyWrite": [
+        "/Library",
+        "/System",
+        "/Applications",
+        "/usr",
+        "/private/etc"
+      ]
+    },
+    "network": {
+      "allowedDomains": [
+        "github.com",
+        "api.github.com",
+        "*.githubusercontent.com"
+      ],
+      "allowManagedDomainsOnly": true,
+      "allowMachLookup": [
+        "com.apple.CoreSimulator.*"
+      ],
+      "allowUnixSockets": [
+        "/private/var/tmp/com.apple.launchd.miKLLl7MDe/com.apple.testmanagerd.unix-domain.socket",
+        "/private/var/tmp/com.apple.launchd.cr1o7C4LrD/com.apple.testmanagerd.unix-domain.socket",
+        "/private/tmp/com.apple.launchd.p3UjxP0KZT/com.apple.testmanagerd.unix-domain.socket",
+        "/private/var/tmp/com.apple.launchd.KKEki93O7U/com.apple.testmanagerd.unix-domain.socket"
+      ]
+    },
+    "allowPty": true
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I -S '/Library/Application Support/ClaudeCode/hooks/guard-file-writes.py'",
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}

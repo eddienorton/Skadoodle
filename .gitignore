@@ -48,3 +48,6 @@ GoogleService-Info.plist
 snoodle/Secrets.swift
 scripts/*service-account*.json
 scripts/node_modules/
+
+# Private: promo-code ledger and other personal records (never push)
+manager/private/

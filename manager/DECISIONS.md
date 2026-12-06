@@ -1,0 +1,16 @@
+# Company-level decisions (Manager-owned; per-app decisions live in each repo)
+
+- 2026-12-04 Org: Eddie → Manager → Marketing Lead + app agents; no Engineering Lead; temporary helpers allowed; shared memory in files with single-owner records; lateral agent talk for routine handoffs.
+- 2026-12-04 Skadoodle parked (personal use only; no updates or promotion).
+- 2026-12-04 Trivia: all editions use AI approval (editorial-check-v1 + cross-check); Eddie spot-checks weekly.
+- 2026-12-04 Video strategy: one current trailer per app; dated spotlights accumulate; per-app playlists; anything untrue → Unlisted (never deleted). YoNYC-Marketing/STRATEGY.md.
+- 2026-12-04 YouTube "AI use": No for app films (real footage + a non-real-person AI narrator); the description always discloses AI narration. IMOW (synthetic Lincoln) to be decided.
+- 2026-12-04 Totals spotlight released before Apple approves 1.1 (Eddie's call; the copy says Totals comes with 1.1).
+- 2026-12-04 Company name: **YoNYC** (keep it; yonyc.app, @yonycapps). "maxsdad" stays only where Apple needs it behind the scenes (bundle IDs). Day 1 = the day Eddie releases Trivia Factory, framed as the launch of YoNYC and its whole app line, with a brand film about the maker.
+- 2026-12-04 Trivia content ladder: originals always first; a per-topic scorecard (pass rate, duplicate rate, effort per approved) warns when "the well is running dry"; sibling questions (new questions from already-verified sources) run ONLY on Eddie's word, never automatically; siblings join the library and the recycling pool, kept apart from their parent. Build the scorecard + a small SNL sibling test after Phase A.
+- 2026-12-04 YouTube "only the best posted": only the best current cut of each video is public and listed; older or weaker cuts are unlisted (never deleted) and removed from playlists.
+- 2026-12-04 Runner: root-owned fixed jobs run as Eddie; new jobs need his sudo install.
+- 2026-12-05 App-bet experiments ("let AI pick the idea and build it"): exploration, not product pipeline; Eddie expects nothing to move forward (IMOW was the rare one). Bet #2 "Countback" (dinner timing, experiments/app-bet-2) is PARKED: superb effort, but a hard sell and a distraction now; maybe revisit. Notes kept: navigation, the time chart is the star, frying-pan icon unclear, timing not recipes (no ingredients/shopping), for capable home cooks hosting big meals. Mitch and Danny are possible testers if revisited.
+- 2026-12-05 Trivia Factory release = the day Apple approves (no fixed or January date; supersedes "Day 1 = brand-film launch"). On approval: reset the show calendar so night 1 is release day (5 questions, no previous shows), then Eddie releases the same day. From day 2, everyone has previous shows. The brand film / bigger YoNYC moment comes later as its own event.
+- 2026-12-05 Promo codes for Max: ONE text with fresh codes for all 5 apps; ignore existing codes and their expiry dates (the Dec 19 Subway code no longer matters).
+- Standing: App Store, not TestFlight testing; no submit/upload/push/deploy/delete without Eddie's go; never weaken security; IMOW recordings and transcripts preserved; never uninstall WhereWuzi; SSNYC is top priority.

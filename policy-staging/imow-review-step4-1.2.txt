@@ -1,0 +1,2 @@
+4. "Your book" lists the stories; open one to listen, edit, add a photo or send it. "Make my book" first offers to check names and words, then creates the PDF.
+5. A story of only a few words is marked "unfinished" and isn't printed until more is added, or until "Put it in my book as it is" is chosen (on the story, or under "Not in your book yet" in Make my book).

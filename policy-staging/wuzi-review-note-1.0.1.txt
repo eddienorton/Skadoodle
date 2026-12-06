@@ -1,0 +1,1 @@
+ In 1.0.1 this alert is marked Time Sensitive so it can reach the user during a Focus; no other notifications are Time Sensitive.
