@@ -3,5 +3,5 @@
 cd "$HOME/Development/Active/NYCTrivia-factory" || exit 1
 export PATH="/opt/homebrew/opt/openjdk/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 java -version 2>&1 | head -1
-bash firebase/tests/run-tests.sh approval-flag.unit.test.mjs 2>&1 | tail -60
+bash firebase/tests/run-tests.sh 2>&1 | grep -E "^# (tests|pass|fail)|^not ok|✖|Error:|exit:" | head -80
 echo "exit: ${PIPESTATUS[0]}"

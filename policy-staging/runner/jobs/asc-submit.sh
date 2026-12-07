@@ -1,6 +1,6 @@
 #!/bin/bash
 # App Store release for ONE app version, from .runner/release/request.json: mode "check" only READS and prints the plan; mode "submit" sets What's New, attaches the build and submits for review.
-# Only on Eddie's go for that version. Apps allowed: imow, ssnyc, wuzi, bathroom. Key: "Claude release" (App Manager, 5W6Z8YZHZ6). Never prints the key. Never releases to the public (release type is left as it is).
+# Only on Eddie's go for that version. Apps allowed: imow, ssnyc, wuzi, bathroom, players. Key: "Claude release" (App Manager, 5W6Z8YZHZ6). Never prints the key. Never releases to the public (release type is left as it is).
 REQ="$HOME/Development/Active/Skadoodle/.runner/release/request.json"
 [ -f "$REQ" ] || { echo "no $REQ"; exit 1; }
 SNAP="$REQ.done-$(date +%Y%m%d-%H%M%S)"; mv "$REQ" "$SNAP" || exit 1
@@ -11,7 +11,7 @@ export ASC_KEY_FILE="$HOME/.appstoreconnect/private_keys/AuthKey_5W6Z8YZHZ6.p8"
 /usr/bin/env node --input-type=module <<'EOF'
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-const BUNDLES = {imow: 'maxsdad.TellMe', ssnyc: 'maxsdad.SimpleSubwayNYC', wuzi: 'maxsdad.WhereWuzi', bathroom: 'maxsdad.NearestBathroomNYC'};
+const BUNDLES = {imow: 'maxsdad.TellMe', ssnyc: 'maxsdad.SimpleSubwayNYC', wuzi: 'maxsdad.WhereWuzi', bathroom: 'maxsdad.NearestBathroomNYC', players: 'maxsdad.shuffleboard-ratings'};
 const req = JSON.parse(fs.readFileSync(process.env.REQ_FILE, 'utf8'));
 const bundle = BUNDLES[req.app];
 const die = m => { console.log('STOPPED: ' + m); process.exit(1); };

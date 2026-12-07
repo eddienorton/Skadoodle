@@ -1,12 +1,53 @@
 # YoNYC status board
 
 Owner: Manager / VP (Claude, session "skadoodle-19"). Eddie reads this; one page, most urgent first.
-Last updated: 2026-12-05 ~11 PM ET.
+Last updated: 2026-12-07 ~1:20 AM ET (SIN section).
+
+## SIN security batch 1: DONE Dec 7 8:16 AM
+Deployed, lint clean, Eddie tested sign-in and the members list. Also: nameless (***) members hidden from the list, profile buttons centered. Commit 11adf7b, pushed to private GitHub. sin-data-noexec.conf confirmed active by the deploy log. Next: batch 2 (see manager/sin-sql-audit-2026-12-07.md; a copy is in ~/Development/Archive/SIN-code-and-db/).
+
+## Morning Dec 7 list: ALL DONE by 8:45 AM
+Installer run (app-upload factory). IMOW 1.3 site patch live (release 1796649543942000). Trivia docs commit 75b4d45, pushed. App ID description renamed to "Trivia Factory". Google 2SV was already on (yonycapps@gmail.com, phone). Oracle budget "sin-free-guard" $1/month with an alert at $0.01 actual spend (account is Pay As You Go). Trivia 1.1.1 (2) TestFlight upload running.
+
+## (old) URGENT for the morning: SIN security batch 1
+The overnight read-only audit (manager/sin-sql-audit-2026-12-07.md) found holes the Dec 7 lockdown missed:
+- `sql` in ratings.php runs any SQL, signed-out.
+- An email-login SQL injection can sign in as Eddie.
+- setExpertMode & co. let anyone change anyone's privileges.
+- get_recent_members dumps every member's phone and email.
+Fix: start an Archive session (cd ~/Development/Archive && claude), point it at the audit file, do batch 1 and deploy. That rule is why it wasn't fixed overnight (no Archive edits from this session; deploying untested login changes with nobody awake was also too risky). The access-log scan on Dec 7 showed no use of the commands it checked, but it didn't cover these.
+
+## MORNING Dec 7: Eddie's steps (he asked for minimal involvement)
+1. App ID rename (2 min, portal): developer.apple.com/account → Certificates, IDs & Profiles → Identifiers → "XC maxsdad TriviaFactory" → Description "Trivia Factory" → Save. A label only; signing is unaffected.
+2. Installer, once (plain Terminal): `sudo bash ~/Development/Active/Skadoodle/install.sh`. CHANGED: app-upload.sh gains "factory" (archives Trivia Factory 1.1.1 (2) from a clean worktree pinned at f61b871 with version overrides; no commits, main checkout untouched). Then Claude queues the TestFlight upload itself.
+3. IMOW 1.3 site patch: `bash ~/Development/Active/WhereWuzi/AppStore/web-imow13.sh`, then answer y.
+4. Trivia docs commit (the trivia-factory session's 5 staged files; its own commit was refused): `git -C ~/Development/Active/NYCTrivia-factory commit -m "Docs: 7 Dec fx deploy record"`. Staged only; the ~1,100 modified question files are NOT staged (trivia-waves' work).
+5. Google 2-step verification (due Dec 12): the Google Cloud console showed a yellow banner when the SIN GCP project was created. Without 2SV, the account loses console access, including YoNYC's projects (Firebase hunzee-4fde2, etc.). Turn it on at myaccount.google.com → Security → 2-Step Verification, on the account signed in to the console. Also the Oracle $1 budget alert: click-through with Claude.
+
+## Trivia Factory server (Dec 7 ~2:30 AM)
+- DEPLOYED by Eddie (typed DEPLOY in Skadoodle/trivia-fx-deploy.sh): the 6 fx_* account-fix functions from f61b871 (== 7732de6), no extra CPU (f1290d6 reverted in 3d9996e). Emulator suite 135/135. Token used once and removed.
+- Lesson: firebase-tools passes only the .env file to the code at deploy time, so TRIVIA_FACTORY_FUNCTIONS=on must go in functions/.env.hunzee-4fde2 (temporarily), not the shell.
+- Pending: Eddie's on-phone delete test, then the factory-delete-timing job. The trivia-factory session's doc commit (deploy record + corrected instructions; staged) was refused by its permissions; it needs Eddie's commit, along with SAME_DAY_RELEASE.md. Do NOT commit it on its behalf.
+
+## Shuffleboard Ratings / SIN (Dec 6)
+- Eddie wants SIN + the ratings app back, likely with a fresh iOS app. Findings: manager/shuffleboard-restore-2026-12-06.md. Pick: Oracle Always Free VM (Firebase can't run PHP/MySQL). Not a launch prerequisite.
+- Eddie making the SIN GitHub repo PRIVATE (it held passwords + member contacts). He'll explain the plan in a Facebook post to the ~1,000-member shuffleboard group.
+- 14:28 SIN LIVE at http://129.159.179.197/sin/ (Oracle Ashburn, VM "SIN", E2.1.Micro 1 GB, Ubuntu 24.04, PHP 8.3, MariaDB 10.11; account upgraded to Pay-As-You-Go by Eddie, Always Free limits only). All tests pass: 156 tables, 7,928 players, ratings thru 2026, photos, API /sin/api/players. Built via Skadoodle/sin-vm.sh (Cloud Shell) + runner job sin-restore. SSH key ~/.ssh/sin_oracle; DB password only in /root/sin-db.env on the VM.
+- 19:20 SIN at https://sin.yonyc.app/sin/ (GoDaddy A record, Let's Encrypt). Shuffleboard Ratings 1.0.1 (4) WAITING_FOR_REVIEW. Done today via archive-4f + runner deploys: PHP 8 count() fixes, FB login off (old FB app can't add Login), unsafe password reset off, new welcome screen + Google sign-in (GCP project sin-shuffleboard, published) with one-tap "Are you X?" linking (honor system; logged in sin_link_log), 1-year remember cookie, visitor counter (distinct people), sponsor/ConSINtration use uploaded mugs. Migrations in deploy.sh: 001/003 link Eddie's 2 Gmails to tsn_user 72; 002 stripped ALL admin powers (incl. Eddie, his call). Eddie posted in Fast Eddie's Shuffleboard Corner.
+- Dec 6 night to Dec 7 ~1:20 AM (archive-18, all deployed, Eddie approved each one): Google photo offer + sign-in nudge; Bowers upload = any signed-in member (honor system), server-checked, .csv/.txt only, one transaction, result shown; sin_data can't run PHP (Apache conf; scan found nothing planted); new intro screen (photo, greeting, last visit, 6 tiles: Ratings|Tournaments / Add player|Add tournament / Rate|Something else, visitor counter, sign-in invite for look-arounds); shared sinAskSignIn prompt at ~20 gated spots; cache busting (?v= per deploy + Cache-Control); player list, profile popup (sparkline, medal pills, commenter mugs), sponsors grid, menus (card on desktop, bottom sheet on phone), My Info card, device_type recorded on every sign-in, keyboard-on-tap fix.
+- SECURITY LOCKDOWN (Dec 7 ~1:15): the server had no checks on admin commands. Now the Admin panel is blank and Eddie-only; old admin actions are disabled for everyone (clearNewPlayers, notifications, superpowers/privileges, etc.); callFuncs whitelisted; sql_SELECT replaced by named chart queries (chart_queries.php); kill_file only deletes temp fliers. Access-log scan: 0 hits; no admin-flag accounts. Wider SQL injection in other commands remains (old code): fix before or after ratings day.
+- GitHub backup: eddienorton/shuffleboard-information-network (PRIVATE), pushed through 8137fb8 (lockdown included) by the sin-backup runner job; ops/sin-restore/ = redacted copies of the deploy scripts.
+- archive-18 has closed (Dec 7 ~2:50 AM). The next SIN work needs a new Archive session (Eddie: cd ~/Development/Archive && claude). First job: an inventory and batch plan to close the remaining SQL injection (Eddie ok'd it Dec 7).
+- Dec 7 plan (Eddie): rename the App ID description to "Trivia Factory"; Trivia 1.1.1 to TestFlight (staging only; app-upload.sh "factory" case staged, needs the installer + Eddie's commit of the trivia docs first); Google 2SV by Dec 12; Oracle $1 budget alert; IMOW 1.3 site patch. Eddie: Bowers upload fine as-is (ratings go back to 2002), no rush concern, banner already posted.
+- SIN next: open one Analytics chart (rewired; done, works); test Upload Bowers with the 2026 file before the 2027 file arrives (~500 visitors this week); check that the 1 GB VM handles the rush; Coin Toss banner made (experiments/sin-banner/sin-is-back.png), Eddie to post.
+- SIN open: ratings app repo has no remote; $1 Oracle budget alert; 5 legacy PHP files fail lint (unused). SIN is NOT YoNYC, free app.
 
 ## Dec 6 morning
 - SUBMITTED 10:17 AM: WhereWuzi 1.1.1 (2) (photo viewer: zoom, swipe the day, map strip, History "Photos (N)"; feature/photo-viewer 32a54f3) and Nearest Bathroom 1.1.1 (4) (free-drag tray, filled prev/next arrows; release/1.1.1 0aa2305). Both WAITING_FOR_REVIEW. Bathroom drag not hand-checked yet.
 - Subway 2.0.2 (136) = Nearby card flash on tap, nearby-card-flash e666794 in wt-dfbs, tests green. Submit after Apple clears 2.0.1 (What's New not drafted yet).
-- Bathroom has NO git remote (no backup). Needs a private GitHub repo: Eddie's go.
+- Backups DONE 11:11 AM: Bathroom (eddienorton/NearestBathroomNYC, in git-push-all), website (eddienorton/yonyc-website), HQ files (Skadoodle repo, branch minimal-restart, 1a5b3bf; runner job hq-backup re-commits + pushes them and the site). manager/private never committed. YoNYC-Marketing still not backed up (large; cloud drive later).
+- IMOW 1.3 LIVE 11:19 AM (tag v1.3, merged to master, pushed). Site patch staged for the typing option (WhereWuzi/AppStore/website-imow13.patch; Eddie runs `bash ~/Development/Active/WhereWuzi/AppStore/web-imow13.sh` on his go). Raise it in the "all live" wrap-up, not before.
+- 11:08/11:09 AM: Subway 2.0.1 and IMOW 1.3 In Review. Hourly cron "RELEASE WATCH" submits 2.0.2 when 2.0.1 is live.
 - New runner jobs: bathroom-tests, wuzi-viewer-shots; app-upload + asc-submit accept "bathroom". Bathroom agent: nearestbathroomnyc-6d.
 
 ## Tonight (Dec 5) in one glance
